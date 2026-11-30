@@ -9,6 +9,7 @@ import 'package:gm_fabrica_monitoramento/src/features/freezer/ui/view_models/fre
 import 'package:gm_fabrica_monitoramento/src/features/freezer/ui/views/freezer_monitoring_card.dart';
 import 'package:gm_fabrica_monitoramento/src/features/production/ui/view_models/egg_count_view_model.dart';
 import 'package:gm_fabrica_monitoramento/src/features/production/ui/views/egg_count_card.dart';
+import 'package:gm_fabrica_monitoramento/src/features/production/ui/views/goal_celebration_overlay.dart';
 import 'package:gm_fabrica_monitoramento/src/features/settings/ui/view_models/settings_view_model.dart';
 import 'package:gm_fabrica_monitoramento/src/features/settings/ui/views/settings_dialog.dart';
 import 'package:provider/provider.dart';
@@ -30,106 +31,114 @@ final class DashboardView extends StatelessWidget {
       body: SafeArea(
         top: false,
         bottom: false,
-        child: LayoutBuilder(
-          builder: (context, constraints) {
-            final isLandscape = AppBreakpoints.isLandscape(context);
-            final isWideEnough =
-                constraints.maxWidth >= AppBreakpoints.compactMax;
-            final isTablet = AppBreakpoints.isTabletKiosk(context);
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final isLandscape = AppBreakpoints.isLandscape(context);
+                final isWideEnough =
+                    constraints.maxWidth >= AppBreakpoints.compactMax;
+                final isTablet = AppBreakpoints.isTabletKiosk(context);
 
-            // Modo Kiosk Horizontal (Lenovo Idea Tab TB336FU 11" 2560x1600 16:10 ou Galaxy A05 ~800x360 dp):
-            // 100% fixo na tela sem scroll, aproveitando toda a altura 16:10 do tablet.
-            if (isLandscape && isWideEnough) {
-              return Padding(
-                padding: EdgeInsets.symmetric(
-                  horizontal: isTablet ? AppSpacing.md : AppSpacing.xs,
-                  vertical: isTablet ? AppSpacing.xs : 4,
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    _TopKioskStatusStrip(
-                      eggViewModel: eggViewModel,
-                      freezerViewModel: freezerViewModel,
-                      settingsViewModel: settingsViewModel,
+                // Modo Kiosk Horizontal (Lenovo Idea Tab TB336FU 11" 2560x1600 16:10 ou Galaxy A05 ~800x360 dp):
+                // 100% fixo na tela sem scroll, aproveitando toda a altura 16:10 do tablet.
+                if (isLandscape && isWideEnough) {
+                  return Padding(
+                    padding: EdgeInsets.symmetric(
+                      horizontal: isTablet ? AppSpacing.md : AppSpacing.xs,
+                      vertical: isTablet ? AppSpacing.xs : 4,
                     ),
-                    SizedBox(height: isTablet ? AppSpacing.xs : 4),
-                    Expanded(
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          // Zona Esquerda: Embalagem e Contagem de Ovos (0ms)
-                          Expanded(
-                            flex: isTablet ? 50 : 52,
-                            child: EggCountCard(viewModel: eggViewModel),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        _TopKioskStatusStrip(
+                          eggViewModel: eggViewModel,
+                          freezerViewModel: freezerViewModel,
+                          settingsViewModel: settingsViewModel,
+                        ),
+                        SizedBox(height: isTablet ? AppSpacing.xs : 4),
+                        Expanded(
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              // Zona Esquerda: Embalagem e Contagem de Ovos (0ms)
+                              Expanded(
+                                flex: isTablet ? 50 : 52,
+                                child: EggCountCard(viewModel: eggViewModel),
+                              ),
+                              SizedBox(
+                                width: isTablet ? AppSpacing.sm : AppSpacing.xs,
+                              ),
+                              // Zona Direita: Monitoramento Adaptativo dos 2 Freezers
+                              Expanded(
+                                flex: isTablet ? 50 : 48,
+                                child: FreezerMonitoringZone(
+                                  viewModel: freezerViewModel,
+                                ),
+                              ),
+                            ],
                           ),
-                          SizedBox(
-                            width: isTablet ? AppSpacing.sm : AppSpacing.xs,
-                          ),
-                          // Zona Direita: Monitoramento Adaptativo dos 2 Freezers
-                          Expanded(
-                            flex: isTablet ? 50 : 48,
-                            child: FreezerMonitoringZone(
-                              viewModel: freezerViewModel,
-                            ),
-                          ),
-                        ],
-                      ),
+                        ),
+                      ],
                     ),
-                  ],
-                ),
-              );
-            }
+                  );
+                }
 
-            // Modo Retrato em Tablet (ex.: 800x1280 dp no TB336FU): preenche 100% da altura sem scroll se houver espaço vertical suficiente
-            if (!isLandscape && constraints.maxHeight >= 900) {
-              return Padding(
-                padding: const EdgeInsets.all(AppSpacing.md),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    _TopKioskStatusStrip(
-                      eggViewModel: eggViewModel,
-                      freezerViewModel: freezerViewModel,
-                      settingsViewModel: settingsViewModel,
+                // Modo Retrato em Tablet (ex.: 800x1280 dp no TB336FU): preenche 100% da altura sem scroll se houver espaço vertical suficiente
+                if (!isLandscape && constraints.maxHeight >= 900) {
+                  return Padding(
+                    padding: const EdgeInsets.all(AppSpacing.md),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        _TopKioskStatusStrip(
+                          eggViewModel: eggViewModel,
+                          freezerViewModel: freezerViewModel,
+                          settingsViewModel: settingsViewModel,
+                        ),
+                        const SizedBox(height: AppSpacing.sm),
+                        Expanded(
+                          flex: 46,
+                          child: EggCountCard(viewModel: eggViewModel),
+                        ),
+                        const SizedBox(height: AppSpacing.sm),
+                        Expanded(
+                          flex: 54,
+                          child: FreezerMonitoringZone(
+                            viewModel: freezerViewModel,
+                          ),
+                        ),
+                      ],
                     ),
-                    const SizedBox(height: AppSpacing.sm),
-                    Expanded(
-                      flex: 46,
-                      child: EggCountCard(viewModel: eggViewModel),
-                    ),
-                    const SizedBox(height: AppSpacing.sm),
-                    Expanded(
-                      flex: 54,
-                      child: FreezerMonitoringZone(viewModel: freezerViewModel),
-                    ),
-                  ],
-                ),
-              );
-            }
+                  );
+                }
 
-            return SingleChildScrollView(
-              physics: const ClampingScrollPhysics(),
-              padding: const EdgeInsets.symmetric(
-                horizontal: AppSpacing.sm,
-                vertical: AppSpacing.xs,
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  _TopKioskStatusStrip(
-                    eggViewModel: eggViewModel,
-                    freezerViewModel: freezerViewModel,
-                    settingsViewModel: settingsViewModel,
+                return SingleChildScrollView(
+                  physics: const ClampingScrollPhysics(),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: AppSpacing.sm,
+                    vertical: AppSpacing.xs,
                   ),
-                  const SizedBox(height: AppSpacing.xs),
-                  EggCountCard(viewModel: eggViewModel),
-                  const SizedBox(height: AppSpacing.xs),
-                  FreezerMonitoringZone(viewModel: freezerViewModel),
-                ],
-              ),
-            );
-          },
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      _TopKioskStatusStrip(
+                        eggViewModel: eggViewModel,
+                        freezerViewModel: freezerViewModel,
+                        settingsViewModel: settingsViewModel,
+                      ),
+                      const SizedBox(height: AppSpacing.xs),
+                      EggCountCard(viewModel: eggViewModel),
+                      const SizedBox(height: AppSpacing.xs),
+                      FreezerMonitoringZone(viewModel: freezerViewModel),
+                    ],
+                  ),
+                );
+              },
+            ),
+            GoalCelebrationOverlay(viewModel: eggViewModel),
+          ],
         ),
       ),
     );

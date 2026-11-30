@@ -12,6 +12,7 @@ import 'package:gm_fabrica_monitoramento/src/data/websocket/websocket_service.da
 import 'package:gm_fabrica_monitoramento/src/domain/models/daily_production_accounting_model.dart';
 import 'package:gm_fabrica_monitoramento/src/domain/models/product_model.dart';
 import 'package:gm_fabrica_monitoramento/src/domain/models/production_batch_model.dart';
+import 'package:gm_fabrica_monitoramento/src/domain/models/production_order_model.dart';
 import 'package:gm_fabrica_monitoramento/src/utils/result.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -23,9 +24,14 @@ final class ProductionRepository {
   StreamSubscription? _wsSubscription;
   Timer? _midnightTimer;
   Timer? _bufferFlushTimer;
+  Timer? _orderProgressSyncTimer;
   late final Future<void> _readyFuture;
 
   ProductionBatchModel? _activeBatch;
+  ProductionOrderModel? _activeProductionOrder;
+  int _activeTargetEggs = 0;
+  List<ProductionOrderModel> _availableProductionOrders = const [];
+  bool _manualClosedToday = false;
   DailyProductionAccountingModel _currentAccounting =
       DailyProductionAccountingModel.zero(DateTime.now());
   List<ProductModel> _availableProducts = const [];
@@ -44,6 +50,11 @@ final class ProductionRepository {
   final Map<String, int> _carryOverByBatchId = {};
 
   final _carryOverUnitsController = StreamController<int>.broadcast();
+  final _activeOrderController =
+      StreamController<ProductionOrderModel?>.broadcast();
+  final _targetEggsController = StreamController<int>.broadcast();
+  final _availableOrdersController =
+      StreamController<List<ProductionOrderModel>>.broadcast();
 
   // Streams reativos para a UI (latência zero - Hot Path)
   final _activeBatchController =
@@ -95,8 +106,18 @@ final class ProductionRepository {
   Stream<RoomRawData?> get roomStream => _roomController.stream;
   Stream<int> get activeCarryOverUnitsStream =>
       _carryOverUnitsController.stream;
+  Stream<ProductionOrderModel?> get activeProductionOrderStream =>
+      _activeOrderController.stream;
+  Stream<int> get activeTargetEggsStream => _targetEggsController.stream;
+  Stream<List<ProductionOrderModel>> get availableProductionOrdersStream =>
+      _availableOrdersController.stream;
 
   ProductionBatchModel? get currentActiveBatch => _activeBatch;
+  ProductionOrderModel? get currentActiveProductionOrder =>
+      _activeProductionOrder;
+  int get currentActiveTargetEggs => _activeTargetEggs;
+  List<ProductionOrderModel> get currentAvailableProductionOrders =>
+      _availableProductionOrders;
   int get currentActiveCarryOverUnits =>
       _activeBatch != null ? (_carryOverByBatchId[_activeBatch!.id] ?? 0) : 0;
   DailyProductionAccountingModel get currentDailyAccounting =>
@@ -118,6 +139,7 @@ final class ProductionRepository {
 
     // 2. Verifica e encerra qualquer lote deixado aberto em dias anteriores
     await checkAndCloseExpiredBatches();
+    await _restoreManualClosedFlag();
 
     // 3. Carrega lote ativo atual (se houver para o dia de hoje)
     final activeResult = await _dao.getActiveBatch();
@@ -125,6 +147,7 @@ final class ProductionRepository {
       final restored = activeResult.valueOrThrow;
       if (restored != null) {
         await _restoreCarryOverForBatch(restored.id);
+        await _restoreOrderMetadataForBatch(restored.id);
         // Caso já tenha chegado algum frame de telemetria do ESP32 durante o _init(),
         // reconcilia a diferença entre o hardware e a última quantidade persistida
         if (_lastHardwareCount != null &&
@@ -143,12 +166,20 @@ final class ProductionRepository {
         }
       } else {
         _activeBatch = null;
+        _activeProductionOrder = null;
+        _activeTargetEggs = 0;
       }
       if (!_activeBatchController.isClosed) {
         _activeBatchController.add(_activeBatch);
       }
       if (!_carryOverUnitsController.isClosed) {
         _carryOverUnitsController.add(currentActiveCarryOverUnits);
+      }
+      if (!_activeOrderController.isClosed) {
+        _activeOrderController.add(_activeProductionOrder);
+      }
+      if (!_targetEggsController.isClosed) {
+        _targetEggsController.add(_activeTargetEggs);
       }
     }
 
@@ -158,8 +189,9 @@ final class ProductionRepository {
     // 5. Agenda timer para a virada da meia-noite (00:00:00)
     _scheduleMidnightTimer();
 
-    // 6. Busca produtos reais do Supabase em background (sem bloquear a inicialização)
+    // 6. Busca produtos e Ordens de Produção reais do Supabase em background (sem bloquear a inicialização)
     unawaited(refreshProductsFromSupabase());
+    unawaited(refreshProductionOrdersFromSupabase());
   }
 
   /// Sincroniza e garante que o lote ativo do dia continue aberto ao voltar para o app (onResume),
@@ -171,6 +203,7 @@ final class ProductionRepository {
     }
 
     await checkAndCloseExpiredBatches();
+    await _restoreManualClosedFlag();
     final activeResult = await _dao.getActiveBatch();
     if (activeResult.isOk) {
       final restored = activeResult.valueOrThrow;
@@ -185,13 +218,109 @@ final class ProductionRepository {
         _lastHardwareCount ??= _activeBatch!.actualQuantity;
       } else {
         _activeBatch = null;
+        _activeProductionOrder = null;
+        _activeTargetEggs = 0;
       }
       if (!_activeBatchController.isClosed) {
         _activeBatchController.add(_activeBatch);
       }
+      if (!_activeOrderController.isClosed) {
+        _activeOrderController.add(_activeProductionOrder);
+      }
+      if (!_targetEggsController.isClosed) {
+        _targetEggsController.add(_activeTargetEggs);
+      }
     }
     await refreshDailyAccounting();
+    unawaited(refreshProductionOrdersFromSupabase());
   }
+
+  /// Busca as Ordens de Produção (`public.production_orders`) planejadas ou em processo no Supabase.
+  /// Se não houver lote aberto hoje (e o operador não tiver encerrado manualmente o turno de hoje),
+  /// abre automaticamente a produção do dia com o produto e a quantidade planejada (`plannedQty`) como meta.
+  Future<Result<List<ProductionOrderModel>>>
+  refreshProductionOrdersFromSupabase({
+    bool autoStartIfIdle = true,
+  }) => Result.catchInAsync(
+    fn: () async {
+      final remote = remoteDatasource;
+      if (remote == null) {
+        return _availableProductionOrders;
+      }
+
+      final orders = await remote.fetchActiveProductionOrders();
+      _availableProductionOrders = orders;
+      if (!_availableOrdersController.isClosed) {
+        _availableOrdersController.add(_availableProductionOrders);
+      }
+
+      // Se já existe um lote ativo vinculado a uma OP, atualiza a meta caso o gestor tenha editado a OP
+      if (_activeBatch != null) {
+        if (_activeProductionOrder != null) {
+          final updatedOrder = orders
+              .where((o) => o.id == _activeProductionOrder!.id)
+              .firstOrNull;
+          if (updatedOrder != null) {
+            _activeProductionOrder = updatedOrder;
+            _activeTargetEggs = updatedOrder.plannedQty;
+            await _persistOrderMetadataForBatch(
+              batchId: _activeBatch!.id,
+              orderId: updatedOrder.id,
+              targetEggs: updatedOrder.plannedQty,
+            );
+            if (!_activeOrderController.isClosed) {
+              _activeOrderController.add(_activeProductionOrder);
+            }
+            if (!_targetEggsController.isClosed) {
+              _targetEggsController.add(_activeTargetEggs);
+            }
+          }
+        } else {
+          // Se o lote ativo foi aberto sem OP (ou antes de carregar as OPs),
+          // mas há uma OP do mesmo produto para hoje, vincula a meta automaticamente!
+          final now = DateTime.now();
+          final matchingOrder = orders
+              .where(
+                (o) =>
+                    o.product.id == _activeBatch!.product.id &&
+                    o.isScheduledForDate(now),
+              )
+              .firstOrNull;
+          if (matchingOrder != null) {
+            _activeProductionOrder = matchingOrder;
+            _activeTargetEggs = matchingOrder.plannedQty;
+            await _persistOrderMetadataForBatch(
+              batchId: _activeBatch!.id,
+              orderId: matchingOrder.id,
+              targetEggs: matchingOrder.plannedQty,
+            );
+            if (!_activeOrderController.isClosed) {
+              _activeOrderController.add(_activeProductionOrder);
+            }
+            if (!_targetEggsController.isClosed) {
+              _targetEggsController.add(_activeTargetEggs);
+            }
+            _scheduleRemoteOrderProgressSync();
+          }
+        }
+        return _availableProductionOrders;
+      }
+
+      // Abertura automática da produção do dia quando há OP ativa/planejada para hoje
+      if (autoStartIfIdle && !_manualClosedToday && orders.isNotEmpty) {
+        final now = DateTime.now();
+        final candidate =
+            orders.where((o) => o.isInProgress).firstOrNull ??
+            orders.where((o) => o.isScheduledForDate(now)).firstOrNull;
+        if (candidate != null) {
+          await startBatchFromProductionOrder(order: candidate);
+        }
+      }
+
+      return _availableProductionOrders;
+    },
+    tag: 'ProductionRepository.refreshProductionOrdersFromSupabase',
+  );
 
   /// Busca os produtos ativos da tabela `public.products` no Supabase e
   /// atualiza o cache local no SQLite (sem dados mockados).
@@ -426,6 +555,7 @@ final class ProductionRepository {
       }
 
       _queueHitForPersistence(_activeBatch!.id, updatedActual, now);
+      _scheduleRemoteOrderProgressSync();
     }
   }
 
@@ -532,12 +662,163 @@ final class ProductionRepository {
     } catch (_) {}
   }
 
+  String _todayIsoDate() {
+    final now = DateTime.now();
+    return '${now.year.toString().padLeft(4, '0')}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
+  }
+
+  Future<void> _persistManualClosedFlag(bool closed) async {
+    _manualClosedToday = closed;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (closed) {
+        await prefs.setString('kiosk_manual_closed_date', _todayIsoDate());
+      } else {
+        await prefs.remove('kiosk_manual_closed_date');
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _restoreManualClosedFlag() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final savedDate = prefs.getString('kiosk_manual_closed_date');
+      _manualClosedToday = savedDate == _todayIsoDate();
+    } catch (_) {
+      _manualClosedToday = false;
+    }
+  }
+
+  Future<void> _persistOrderMetadataForBatch({
+    required String batchId,
+    String? orderId,
+    required int targetEggs,
+  }) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (orderId != null && orderId.isNotEmpty) {
+        await prefs.setString('batch_order_id_$batchId', orderId);
+      } else {
+        await prefs.remove('batch_order_id_$batchId');
+      }
+      if (targetEggs > 0) {
+        await prefs.setInt('batch_target_eggs_$batchId', targetEggs);
+      } else {
+        await prefs.remove('batch_target_eggs_$batchId');
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _restoreOrderMetadataForBatch(String batchId) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final savedTarget = prefs.getInt('batch_target_eggs_$batchId') ?? 0;
+      final savedOrderId = prefs.getString('batch_order_id_$batchId');
+      _activeTargetEggs = savedTarget;
+      if (savedOrderId != null && savedOrderId.isNotEmpty) {
+        final match = _availableProductionOrders
+            .where((o) => o.id == savedOrderId)
+            .firstOrNull;
+        if (match != null) {
+          _activeProductionOrder = match;
+        }
+      }
+    } catch (_) {}
+  }
+
+  void _scheduleRemoteOrderProgressSync({bool immediate = false}) {
+    final orderId = _activeProductionOrder?.id;
+    final remote = remoteDatasource;
+    if (orderId == null || orderId.isEmpty || remote == null) return;
+
+    _orderProgressSyncTimer?.cancel();
+    if (immediate) {
+      unawaited(
+        remote.updateProductionOrderProgress(
+          orderId: orderId,
+          actualQty: _currentAccounting.netCount,
+          scrapQty: _currentAccounting.discardsCount,
+        ),
+      );
+      return;
+    }
+
+    _orderProgressSyncTimer = Timer(const Duration(seconds: 2), () {
+      final currentOrderId = _activeProductionOrder?.id;
+      if (currentOrderId != null && currentOrderId.isNotEmpty) {
+        unawaited(
+          remote.updateProductionOrderProgress(
+            orderId: currentOrderId,
+            actualQty: _currentAccounting.netCount,
+            scrapQty: _currentAccounting.discardsCount,
+          ),
+        );
+      }
+    });
+  }
+
+  /// Inicia ou troca a produção do dia a partir de uma Ordem de Produção (`ProductionOrderModel`),
+  /// herdando o produto e a quantidade planejada (`plannedQty`) como Meta do Dia.
+  Future<Result<ProductionBatchModel>> startBatchFromProductionOrder({
+    required ProductionOrderModel order,
+    int carryOverUnits = 0,
+  }) => Result.catchInAsync(
+    fn: () async {
+      // Sincroniza o produto da OP no SQLite local para satisfazer a FK de production_batches
+      await _dao.syncProductsFromSupabase([order.product]);
+
+      final current = _activeBatch ?? (await _dao.getActiveBatch()).valueOrNull;
+      if (current != null) {
+        if (current.product.id == order.product.id) {
+          _activeProductionOrder = order;
+          _activeTargetEggs = order.plannedQty;
+          await _persistOrderMetadataForBatch(
+            batchId: current.id,
+            orderId: order.id,
+            targetEggs: order.plannedQty,
+          );
+          if (!_activeOrderController.isClosed) {
+            _activeOrderController.add(_activeProductionOrder);
+          }
+          if (!_targetEggsController.isClosed) {
+            _targetEggsController.add(_activeTargetEggs);
+          }
+          _scheduleRemoteOrderProgressSync(immediate: true);
+          return current;
+        }
+        final closeRes = await closeActiveBatch(
+          batch: current,
+          markManualClose: false,
+        );
+        if (closeRes.isError) {
+          throw closeRes.errorOrThrow;
+        }
+      }
+
+      final startRes = await startProductionBatch(
+        product: order.product,
+        carryOverUnits: carryOverUnits,
+        productionOrder: order,
+        targetEggs: order.plannedQty,
+      );
+      if (startRes.isError) {
+        throw startRes.errorOrThrow;
+      }
+      return startRes.valueOrThrow;
+    },
+    tag: 'ProductionRepository.startBatchFromProductionOrder',
+  );
+
   /// Inicia um novo lote de produção para um produto real.
   /// [carryOverUnits]: quantidade de ovos da caixa anterior que estava incompleta (ex: 23 un.).
+  /// [productionOrder]: OP opcional que originou o lote e define sua meta planejada.
+  /// [targetEggs]: meta opcional de ovos para o dia (se 0 e houver OP do produto para hoje, herda da OP).
   /// Regra de negócio: proibido iniciar outro produto sem antes encerrar o lote atual.
   Future<Result<ProductionBatchModel>> startProductionBatch({
     required ProductModel product,
     int carryOverUnits = 0,
+    ProductionOrderModel? productionOrder,
+    int? targetEggs,
   }) => Result.catchInAsync(
     fn: () async {
       await checkAndCloseExpiredBatches();
@@ -566,15 +847,44 @@ final class ProductionRepository {
           : 50;
       final safeCarryOver = carryOverUnits.clamp(0, boxCap - 1);
 
+      // Se nenhuma OP foi passada explicitamente, verifica se há uma OP do dia para este mesmo produto
+      final now = DateTime.now();
+      final resolvedOrder =
+          productionOrder ??
+          _availableProductionOrders
+              .where(
+                (o) =>
+                    o.product.id == product.id && o.isScheduledForDate(now),
+              )
+              .firstOrNull;
+      final resolvedTarget =
+          (targetEggs != null && targetEggs > 0)
+          ? targetEggs
+          : (resolvedOrder?.plannedQty ?? 0);
+
       _activeBatch = result.valueOrThrow;
+      _activeProductionOrder = resolvedOrder;
+      _activeTargetEggs = resolvedTarget;
       _lastHardwareCount = _activeBatch!.actualQuantity;
+      await _persistManualClosedFlag(false);
       await _persistCarryOverForBatch(_activeBatch!.id, safeCarryOver);
+      await _persistOrderMetadataForBatch(
+        batchId: _activeBatch!.id,
+        orderId: resolvedOrder?.id,
+        targetEggs: resolvedTarget,
+      );
 
       if (!_activeBatchController.isClosed) {
         _activeBatchController.add(_activeBatch);
       }
       if (!_carryOverUnitsController.isClosed) {
         _carryOverUnitsController.add(safeCarryOver);
+      }
+      if (!_activeOrderController.isClosed) {
+        _activeOrderController.add(_activeProductionOrder);
+      }
+      if (!_targetEggsController.isClosed) {
+        _targetEggsController.add(_activeTargetEggs);
       }
       if (!_conveyorWithoutBatchController.isClosed) {
         _conveyorWithoutBatchController.add(false);
@@ -589,6 +899,7 @@ final class ProductionRepository {
       }
 
       await refreshDailyAccounting();
+      _scheduleRemoteOrderProgressSync(immediate: true);
       return _activeBatch!;
     },
     tag: 'ProductionRepository.startProductionBatch',
@@ -600,16 +911,23 @@ final class ProductionRepository {
   Future<Result<ProductionBatchModel>> switchActiveBatchProduct({
     required ProductModel newProduct,
     int carryOverUnits = 0,
+    ProductionOrderModel? productionOrder,
+    int? targetEggs,
   }) => Result.catchInAsync(
     fn: () async {
       await checkAndCloseExpiredBatches();
 
       final current = _activeBatch ?? (await _dao.getActiveBatch()).valueOrNull;
       if (current != null) {
-        if (current.product.id == newProduct.id) {
+        if (current.product.id == newProduct.id &&
+            (productionOrder == null ||
+                productionOrder.id == _activeProductionOrder?.id)) {
           return current;
         }
-        final closeRes = await closeActiveBatch(batch: current);
+        final closeRes = await closeActiveBatch(
+          batch: current,
+          markManualClose: false,
+        );
         if (closeRes.isError) {
           throw closeRes.errorOrThrow;
         }
@@ -618,6 +936,8 @@ final class ProductionRepository {
       final startRes = await startProductionBatch(
         product: newProduct,
         carryOverUnits: carryOverUnits,
+        productionOrder: productionOrder,
+        targetEggs: targetEggs,
       );
       if (startRes.isError) {
         throw startRes.errorOrThrow;
@@ -628,34 +948,49 @@ final class ProductionRepository {
   );
 
   /// Fecha manualmente o lote ativo
-  Future<Result<Unit>> closeActiveBatch({ProductionBatchModel? batch}) =>
-      Result.catchInAsync(
-        fn: () async {
-          final targetBatch = batch ?? _activeBatch;
-          if (targetBatch == null) return unit;
+  Future<Result<Unit>> closeActiveBatch({
+    ProductionBatchModel? batch,
+    bool markManualClose = true,
+  }) => Result.catchInAsync(
+    fn: () async {
+      final targetBatch = batch ?? _activeBatch;
+      if (targetBatch == null) return unit;
 
-          await _flushBuffer();
+      await _flushBuffer();
+      _scheduleRemoteOrderProgressSync(immediate: true);
 
-          final result = await _dao.closeBatch(batch: targetBatch);
-          if (result.isError) {
-            throw result.errorOrThrow;
-          }
+      final result = await _dao.closeBatch(batch: targetBatch);
+      if (result.isError) {
+        throw result.errorOrThrow;
+      }
 
-          if (_activeBatch?.id == targetBatch.id) {
-            _activeBatch = null;
-            if (!_activeBatchController.isClosed) {
-              _activeBatchController.add(null);
-            }
-            if (!_carryOverUnitsController.isClosed) {
-              _carryOverUnitsController.add(0);
-            }
-          }
+      if (markManualClose) {
+        await _persistManualClosedFlag(true);
+      }
 
-          await refreshDailyAccounting();
-          return unit;
-        },
-        tag: 'ProductionRepository.closeActiveBatch',
-      );
+      if (_activeBatch?.id == targetBatch.id) {
+        _activeBatch = null;
+        _activeProductionOrder = null;
+        _activeTargetEggs = 0;
+        if (!_activeBatchController.isClosed) {
+          _activeBatchController.add(null);
+        }
+        if (!_carryOverUnitsController.isClosed) {
+          _carryOverUnitsController.add(0);
+        }
+        if (!_activeOrderController.isClosed) {
+          _activeOrderController.add(null);
+        }
+        if (!_targetEggsController.isClosed) {
+          _targetEggsController.add(0);
+        }
+      }
+
+      await refreshDailyAccounting();
+      return unit;
+    },
+    tag: 'ProductionRepository.closeActiveBatch',
+  );
 
   /// Registra ajuste (quebra/descarte com deltaQty < 0 ou adição manual com deltaQty > 0)
   /// com atualização imediata em memória (0ms Hot Path).
@@ -711,6 +1046,7 @@ final class ProductionRepository {
 
     if (result.isOk) {
       await refreshDailyAccounting();
+      _scheduleRemoteOrderProgressSync();
     }
     return result;
   }
@@ -770,6 +1106,7 @@ final class ProductionRepository {
     _wsSubscription?.cancel();
     _midnightTimer?.cancel();
     _bufferFlushTimer?.cancel();
+    _orderProgressSyncTimer?.cancel();
     _flushBuffer();
     _activeBatchController.close();
     _hitEventController.close();
@@ -780,5 +1117,8 @@ final class ProductionRepository {
     _productsErrorController.close();
     _roomController.close();
     _carryOverUnitsController.close();
+    _activeOrderController.close();
+    _targetEggsController.close();
+    _availableOrdersController.close();
   }
 }

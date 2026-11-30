@@ -189,6 +189,33 @@ class AudioService {
     _play(boxCompletedAsset, fallback: SystemSoundType.alert);
   }
 
+  /// Plays celebratory victory fanfare when daily production goal (100% Meta) is reached
+  void playGoalCompleted({bool forceTest = false}) {
+    if (isMuted ||
+        (!forceTest && (!eggSoundEnabled || !boxCompletedSoundEnabled))) {
+      return;
+    }
+
+    if (!kIsWeb) {
+      try {
+        HapticFeedback.heavyImpact();
+        Future.delayed(const Duration(milliseconds: 140), () {
+          HapticFeedback.mediumImpact();
+        });
+        Future.delayed(const Duration(milliseconds: 300), () {
+          HapticFeedback.heavyImpact();
+        });
+      } catch (_) {}
+    }
+
+    _play(boxCompletedAsset, fallback: SystemSoundType.alert);
+    Future.delayed(const Duration(milliseconds: 220), () {
+      if (!isMuted) {
+        _play(freezerReadyAsset, fallback: SystemSoundType.alert);
+      }
+    });
+  }
+
   /// Plays warning tone when conveyor moves without an active batch
   void playConveyorAlert({bool forceTest = false}) {
     if (isMuted ||

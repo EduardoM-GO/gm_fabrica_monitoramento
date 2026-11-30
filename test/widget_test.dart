@@ -14,9 +14,12 @@ import 'package:gm_fabrica_monitoramento/src/data/remote/supabase_catalog_dataso
 import 'package:gm_fabrica_monitoramento/src/data/services/audio_service.dart';
 import 'package:gm_fabrica_monitoramento/src/data/websocket/enum/ws_connection_state_enum.dart';
 import 'package:gm_fabrica_monitoramento/src/data/websocket/raw_data/base_raw_data.dart';
+import 'package:gm_fabrica_monitoramento/src/data/websocket/raw_data/enum/type_raw_data_enum.dart';
+import 'package:gm_fabrica_monitoramento/src/data/websocket/raw_data/hit_raw_data.dart';
 import 'package:gm_fabrica_monitoramento/src/data/websocket/websocket_service.dart';
 import 'package:gm_fabrica_monitoramento/src/domain/models/freezer_model.dart';
 import 'package:gm_fabrica_monitoramento/src/domain/models/product_model.dart';
+import 'package:gm_fabrica_monitoramento/src/domain/models/production_order_model.dart';
 import 'package:gm_fabrica_monitoramento/src/features/dashboard/ui/views/dashboard_view.dart';
 import 'package:gm_fabrica_monitoramento/src/features/freezer/data/freezer_repository.dart';
 import 'package:gm_fabrica_monitoramento/src/features/freezer/domain/engine/freezer_adaptive_engine.dart';
@@ -66,12 +69,15 @@ final class WidgetTestFakeWs implements WebsocketService {
 
 final class FakeSupabaseCatalogDatasource implements CatalogRemoteDatasource {
   final List<ProductModel> remoteProducts;
+  final List<ProductionOrderModel> remoteProductionOrders;
   final List<EquipmentModel> remoteEquipments;
   final List<FreezerSensorBindingModel> savedBindings;
+  final Map<String, ({int actualQty, int scrapQty})> updatedOrderProgress = {};
 
   FakeSupabaseCatalogDatasource({
     required this.remoteProducts,
     required this.remoteEquipments,
+    this.remoteProductionOrders = const [],
     List<FreezerSensorBindingModel>? initialBindings,
   }) : savedBindings = List<FreezerSensorBindingModel>.from(
          initialBindings ?? const [],
@@ -85,6 +91,19 @@ final class FakeSupabaseCatalogDatasource implements CatalogRemoteDatasource {
 
   @override
   Future<List<ProductModel>> fetchActiveProducts() async => remoteProducts;
+
+  @override
+  Future<List<ProductionOrderModel>> fetchActiveProductionOrders() async =>
+      remoteProductionOrders;
+
+  @override
+  Future<void> updateProductionOrderProgress({
+    required String orderId,
+    required int actualQty,
+    required int scrapQty,
+  }) async {
+    updatedOrderProgress[orderId] = (actualQty: actualQty, scrapQty: scrapQty);
+  }
 
   @override
   Future<List<EquipmentModel>> fetchEquipments() async => remoteEquipments;
@@ -104,6 +123,7 @@ final class FakeSupabaseCatalogDatasource implements CatalogRemoteDatasource {
   @override
   void subscribeRealtime({
     VoidCallback? onProductsChanged,
+    VoidCallback? onProductionOrdersChanged,
     VoidCallback? onEquipmentsChanged,
     VoidCallback? onBindingsChanged,
   }) {}
@@ -626,6 +646,154 @@ void main() {
 
       await tester.tap(find.text('Voltar'));
       await tester.pumpAndSettle();
+
+      eggViewModel.dispose();
+      freezerViewModel.dispose();
+      settingsViewModel.dispose();
+      freezerRepo.dispose();
+      productionRepo.dispose();
+      await fakeWs.dispose();
+      await db.close();
+    },
+  );
+
+  testWidgets(
+    'ProductionOrder auto-starts daily batch with plannedQty goal, displays percentage progress and celebrates when 100% goal is reached',
+    (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      final fakeWs = WidgetTestFakeWs();
+      final audioService = AudioService(isMuted: true);
+
+      final product = ProductModel.fromSupabaseMap({
+        'id': '11111111-1111-4111-8111-111111111111',
+        'name': 'Ovo Ao Leite 250g',
+        'category': 'ovos',
+        'is_active': true,
+      });
+
+      final op = ProductionOrderModel(
+        id: 'op-2026-001',
+        recipeId: 'rec-001',
+        recipeName: 'Ovo Ao Leite 250g (v1)',
+        product: product,
+        plannedQty: 4,
+        status: 'em_processo',
+        plannedStartDate: DateTime.now(),
+        finishedLotCode: 'GM-20261129-0001',
+      );
+
+      final fakeSupabaseCatalog = FakeSupabaseCatalogDatasource(
+        remoteProducts: [product],
+        remoteEquipments: const [],
+        remoteProductionOrders: [op],
+      );
+
+      final settingsViewModel = SettingsViewModel(
+        wsService: fakeWs,
+        audioService: audioService,
+      );
+      final productionRepo = ProductionRepository(
+        db.productionDao,
+        fakeWs,
+        remoteDatasource: fakeSupabaseCatalog,
+      );
+      await productionRepo.ready;
+
+      final freezerRepo = FreezerRepository(
+        freezerDao: db.freezerDao,
+        wsService: fakeWs,
+        productionRepo: productionRepo,
+        engine: const FreezerAdaptiveEngine(),
+        remoteDatasource: fakeSupabaseCatalog,
+      );
+      await freezerRepo.ready;
+
+      final eggViewModel = EggCountViewModel(
+        productionRepo,
+        audioService: audioService,
+      );
+      final freezerViewModel = FreezerMonitoringViewModel(
+        freezerRepo,
+        audioService: audioService,
+      );
+
+      tester.view.physicalSize = const Size(2560, 1600);
+      tester.view.devicePixelRatio = 2.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            Provider<AppDatabase>.value(value: db),
+            Provider<CatalogRemoteDatasource>.value(value: fakeSupabaseCatalog),
+            Provider<WebsocketService>.value(value: fakeWs),
+            Provider<AudioService>.value(value: audioService),
+            Provider<ProductionRepository>.value(value: productionRepo),
+            Provider<FreezerRepository>.value(value: freezerRepo),
+            Provider<SettingsViewModel>.value(value: settingsViewModel),
+            Provider<EggCountViewModel>.value(value: eggViewModel),
+            Provider<FreezerMonitoringViewModel>.value(value: freezerViewModel),
+          ],
+          child: MaterialApp(
+            theme: AppTheme.darkTheme,
+            home: const DashboardView(),
+          ),
+        ),
+      );
+
+      await tester.pumpAndSettle();
+
+      // Verifica que o lote foi aberto automaticamente pela OP com meta de 4 ovos (0%)
+      expect(eggViewModel.hasActiveBatch.value, isTrue);
+      expect(eggViewModel.dailyTargetEggs.value, 4);
+      expect(find.text('PROGRESSO DA META • 0%'), findsOneWidget);
+      expect(find.text('4 ovos'), findsOneWidget);
+
+      // Envia 2 ovos (50% da meta)
+      fakeWs.rawDataController.add(
+        HitRawData(type: TypeRawDataEnum.hit, totalCount: 1),
+      );
+      await tester.pump();
+      fakeWs.rawDataController.add(
+        HitRawData(type: TypeRawDataEnum.hit, totalCount: 2),
+      );
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(eggViewModel.dailyTargetPercent.value, 50);
+      expect(find.text('PROGRESSO DA META • 50%'), findsOneWidget);
+      expect(eggViewModel.isCelebratingGoal.value, isFalse);
+
+      // Envia o 3º e o 4º ovo (100% da meta -> dispara celebração!)
+      fakeWs.rawDataController.add(
+        HitRawData(type: TypeRawDataEnum.hit, totalCount: 3),
+      );
+      await tester.pump();
+      fakeWs.rawDataController.add(
+        HitRawData(type: TypeRawDataEnum.hit, totalCount: 4),
+      );
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(eggViewModel.dailyTargetPercent.value, 100);
+      expect(eggViewModel.isDailyTargetReached.value, isTrue);
+      expect(eggViewModel.isCelebratingGoal.value, isTrue);
+      expect(find.text('PARABÉNS, EQUIPE!'), findsOneWidget);
+      expect(find.text('100% DA META CONCLUÍDA!'), findsOneWidget);
+      expect(find.text('🏆 META BATIDA'), findsOneWidget);
+
+      // Toca em "CONTINUAR PRODUÇÃO" para fechar o modal festivo e continuar trabalhando
+      await tester.tap(find.byKey(const ValueKey('dismiss_goal_celebration_btn')));
+      await tester.pump(const Duration(milliseconds: 400));
+
+      expect(eggViewModel.isCelebratingGoal.value, isFalse);
+      expect(find.text('PARABÉNS, EQUIPE!'), findsNothing);
+      // Selo dourado permanece no card
+      expect(find.text('🏆 META BATIDA'), findsOneWidget);
+
+      // Aguarda debounce de 2s do sync de progresso da OP
+      await tester.pump(const Duration(seconds: 3));
+      expect(fakeSupabaseCatalog.updatedOrderProgress['op-2026-001']?.actualQty, 4);
 
       eggViewModel.dispose();
       freezerViewModel.dispose();

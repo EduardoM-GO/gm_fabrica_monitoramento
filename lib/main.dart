@@ -124,6 +124,9 @@ void main() async {
       onProductsChanged: () {
         productionRepo.refreshProductsFromSupabase();
       },
+      onProductionOrdersChanged: () {
+        productionRepo.refreshProductionOrdersFromSupabase();
+      },
       onEquipmentsChanged: () {
         freezerRepo.refreshEquipmentsAndBindingsFromSupabase();
       },
@@ -269,9 +272,12 @@ class _KioskAuthGateState extends State<_KioskAuthGate> {
     final remote = context.read<CatalogRemoteDatasource>();
 
     prodRepo.refreshProductsFromSupabase();
+    prodRepo.refreshProductionOrdersFromSupabase();
     freezerRepo.refreshEquipmentsAndBindingsFromSupabase();
     remote.subscribeRealtime(
       onProductsChanged: () => prodRepo.refreshProductsFromSupabase(),
+      onProductionOrdersChanged: () =>
+          prodRepo.refreshProductionOrdersFromSupabase(),
       onEquipmentsChanged: () =>
           freezerRepo.refreshEquipmentsAndBindingsFromSupabase(),
       onBindingsChanged: () =>

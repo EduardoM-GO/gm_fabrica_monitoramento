@@ -322,10 +322,25 @@ final class EggCountCard extends StatelessWidget {
                           ),
                         ),
                         SizedBox(width: useLargeMetrics ? 10 : 8),
-                        // Micro-state: StatusBadge do lote (só muda quando abre/fecha lote)
+                        // Micro-state: StatusBadge do lote (ou selo dourado de Meta Batida!)
                         SignalBuilder(
                           builder: (context) {
                             final active = viewModel.hasActiveBatch.value;
+                            final goalReached =
+                                viewModel.isDailyTargetReached.value;
+                            if (active && goalReached) {
+                              return InkWell(
+                                key: const ValueKey('goal_reached_badge_btn'),
+                                borderRadius: AppSpacing.borderRadiusSm,
+                                onTap: viewModel.triggerGoalCelebration,
+                                child: StatusBadge(
+                                  label: '🏆 META BATIDA',
+                                  color: AppTheme.cocoaGold,
+                                  compact: !useLargeMetrics,
+                                  subtle: false,
+                                ),
+                              );
+                            }
                             return StatusBadge(
                               label: active ? 'LOTE ATIVO' : 'EM REPOUSO',
                               color: active
@@ -460,6 +475,120 @@ final class EggCountCard extends StatelessWidget {
                     ),
                   ],
                 ),
+              ),
+
+              // --- Micro-state: Progresso Percentual da Meta do Dia (Ordem de Produção) ---
+              SignalBuilder(
+                builder: (context) {
+                  final hasTarget = viewModel.hasDailyTarget.value;
+                  if (!hasTarget) return const SizedBox.shrink();
+
+                  final targetEggs = viewModel.dailyTargetEggs.value;
+                  final percent = viewModel.dailyTargetPercent.value;
+                  final progress = viewModel.dailyTargetProgress.value;
+                  final isReached = viewModel.isDailyTargetReached.value;
+                  final barColor = isReached
+                      ? AppTheme.cocoaGold
+                      : AppTheme.successGreen;
+
+                  return Padding(
+                    padding: EdgeInsets.only(top: useLargeMetrics ? 10 : 6),
+                    child: InkWell(
+                      key: const ValueKey('daily_goal_progress_bar_section'),
+                      borderRadius: AppSpacing.borderRadiusMd,
+                      onTap: isReached
+                          ? viewModel.triggerGoalCelebration
+                          : null,
+                      child: Container(
+                        padding: EdgeInsets.symmetric(
+                          horizontal: useLargeMetrics
+                              ? AppSpacing.sm
+                              : AppSpacing.xs,
+                          vertical: useLargeMetrics ? 8 : 6,
+                        ),
+                        decoration: BoxDecoration(
+                          color: isReached
+                              ? AppTheme.cocoaGold.withValues(alpha: 0.14)
+                              : colorScheme.surfaceContainerLow,
+                          borderRadius: AppSpacing.borderRadiusMd,
+                          border: Border.all(
+                            color: isReached
+                                ? AppTheme.cocoaGold.withValues(alpha: 0.75)
+                                : colorScheme.outlineVariant.withValues(
+                                    alpha: 0.65,
+                                  ),
+                            width: isReached ? 1.4 : 1.0,
+                          ),
+                        ),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      isReached
+                                          ? Icons.emoji_events_rounded
+                                          : Icons.flag_rounded,
+                                      size: useLargeMetrics ? 16 : 13,
+                                      color: barColor,
+                                    ),
+                                    const SizedBox(width: 5),
+                                    Text(
+                                      isReached
+                                          ? 'META BATIDA • $percent%'
+                                          : 'PROGRESSO DA META • $percent%',
+                                      style: theme.textTheme.labelSmall
+                                          ?.copyWith(
+                                            fontWeight: FontWeight.w900,
+                                            fontSize: useLargeMetrics
+                                                ? 12.5
+                                                : 10.5,
+                                            color: isReached
+                                                ? AppTheme.cocoaGold
+                                                : colorScheme.onSurface,
+                                            letterSpacing: 0.4,
+                                            fontFeatures: const [
+                                              FontFeature.tabularFigures(),
+                                            ],
+                                          ),
+                                    ),
+                                  ],
+                                ),
+                                Text(
+                                  '$targetEggs ovos',
+                                  style: theme.textTheme.labelSmall?.copyWith(
+                                    fontWeight: FontWeight.w900,
+                                    fontSize: useLargeMetrics ? 13 : 11,
+                                    color: isReached
+                                        ? AppTheme.cocoaGold
+                                        : AppTheme.textSecondary,
+                                    fontFeatures: const [
+                                      FontFeature.tabularFigures(),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                            SizedBox(height: useLargeMetrics ? 6 : 4),
+                            SmoothProgressBar(
+                              value: progress,
+                              minHeight: useLargeMetrics ? 8 : 6,
+                              progressColor: barColor,
+                              backgroundColor:
+                                  colorScheme.surfaceContainerHighest,
+                              borderRadius: AppSpacing.borderRadiusXs,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  );
+                },
               ),
 
               SizedBox(height: useLargeMetrics ? 14 : 8),

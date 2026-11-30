@@ -6,6 +6,7 @@ import 'package:gm_fabrica_monitoramento/src/core/widgets/app_states.dart';
 import 'package:gm_fabrica_monitoramento/src/core/widgets/kiosk_subpage_header.dart';
 import 'package:gm_fabrica_monitoramento/src/core/widgets/status_badge.dart';
 import 'package:gm_fabrica_monitoramento/src/domain/models/product_model.dart';
+import 'package:gm_fabrica_monitoramento/src/domain/models/production_order_model.dart';
 import 'package:gm_fabrica_monitoramento/src/features/production/ui/view_models/egg_count_view_model.dart';
 import 'package:signals/signals_flutter.dart';
 
@@ -464,6 +465,48 @@ class _ProductSelectorViewState extends State<ProductSelectorView> {
     }
   }
 
+  Future<void> _confirmAndStartFromOrder(
+    BuildContext context,
+    ProductionOrderModel order,
+  ) async {
+    final activeBatch = widget.viewModel.activeBatch.value;
+    final activeOrder = widget.viewModel.activeProductionOrder.value;
+    if (activeBatch != null &&
+        activeBatch.product.id == order.product.id &&
+        activeOrder?.id == order.id) {
+      if (context.mounted) Navigator.pop(context);
+      return;
+    }
+
+    final boxCap = order.product.defaultBoxCapacity > 0
+        ? order.product.defaultBoxCapacity
+        : 50;
+
+    int carryOver = 0;
+    final remRes = await widget.viewModel.getLastOpenBoxRemainder(
+      productId: order.product.id,
+      targetBoxCapacity: boxCap,
+    );
+    final detectedCarry = remRes.valueOrNull?.carryOverUnits ?? 0;
+
+    if ((detectedCarry > 0 || _forceCarryOverPrompt) && context.mounted) {
+      final chosen = await _promptCarryOverUnitsDialog(
+        context,
+        product: order.product,
+        suggestedCarryOver: detectedCarry,
+        sourceProductName: remRes.valueOrNull?.sourceProductName,
+      );
+      if (chosen == null || !context.mounted) return;
+      carryOver = chosen;
+    }
+
+    await widget.viewModel.startFromProductionOrder(
+      order,
+      carryOverUnits: carryOver,
+    );
+    if (context.mounted) Navigator.pop(context);
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -478,6 +521,9 @@ class _ProductSelectorViewState extends State<ProductSelectorView> {
         child: SignalBuilder(
           builder: (context) {
             final allProducts = widget.viewModel.availableProducts.value;
+            final availableOrders =
+                widget.viewModel.availableProductionOrders.value;
+            final activeOrder = widget.viewModel.activeProductionOrder.value;
             final hasAnyEggs = allProducts.any((p) => p.isEgg);
             final nonEggCategories = _extractNonEggCategories(allProducts);
             final filteredProducts = _filterProducts(allProducts);
@@ -601,9 +647,155 @@ class _ProductSelectorViewState extends State<ProductSelectorView> {
                           const SizedBox(width: AppSpacing.sm),
                           StatusBadge(
                             label:
-                                'Total: ${widget.viewModel.dailyNetCount.value} • Caixas: ${widget.viewModel.dailyCompletedBoxes.value}',
+                                widget.viewModel.dailyTargetEggs.value > 0
+                                ? 'Total: ${widget.viewModel.dailyNetCount.value}/${widget.viewModel.dailyTargetEggs.value} (${widget.viewModel.dailyTargetPercent.value}%) • Caixas: ${widget.viewModel.dailyCompletedBoxes.value}'
+                                : 'Total: ${widget.viewModel.dailyNetCount.value} • Caixas: ${widget.viewModel.dailyCompletedBoxes.value}',
                             color: AppTheme.successGreen,
                             compact: !isTablet,
+                          ),
+                        ],
+                      ),
+                    ),
+                    SizedBox(height: isTablet ? AppSpacing.sm : 6),
+                  ],
+
+                  // Faixa de Ordens de Produção (OPs) Lançadas no ERP (com Meta Planejada)
+                  if (availableOrders.isNotEmpty) ...[
+                    Container(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: isTablet ? AppSpacing.sm : AppSpacing.xs,
+                        vertical: isTablet ? 8 : 6,
+                      ),
+                      decoration: BoxDecoration(
+                        color: colorScheme.surfaceContainerLow,
+                        borderRadius: AppSpacing.borderRadiusMd,
+                        border: Border.all(
+                          color: AppTheme.cocoaGold.withValues(alpha: 0.55),
+                        ),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Row(
+                            children: [
+                              Icon(
+                                Icons.flag_circle_rounded,
+                                size: isTablet ? 18 : 15,
+                                color: AppTheme.cocoaGold,
+                              ),
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: Text(
+                                  'ORDENS DE PRODUÇÃO DO DIA (META ERP SUPABASE)',
+                                  style: theme.textTheme.labelSmall?.copyWith(
+                                    fontWeight: FontWeight.w900,
+                                    fontSize: isTablet ? 12 : 10.5,
+                                    color: AppTheme.cocoaGold,
+                                    letterSpacing: 0.4,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 6),
+                          SizedBox(
+                            height: isTablet ? 64 : 54,
+                            child: ListView.separated(
+                              scrollDirection: Axis.horizontal,
+                              itemCount: availableOrders.length,
+                              separatorBuilder: (_, _) =>
+                                  const SizedBox(width: AppSpacing.xs),
+                              itemBuilder: (context, idx) {
+                                final op = availableOrders[idx];
+                                final isCurrentOp = activeOrder?.id == op.id;
+                                return Card.outlined(
+                                  margin: EdgeInsets.zero,
+                                  color: isCurrentOp
+                                      ? AppTheme.cocoaGold.withValues(
+                                          alpha: 0.18,
+                                        )
+                                      : colorScheme.surfaceContainerHighest,
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: AppSpacing.borderRadiusSm,
+                                    side: BorderSide(
+                                      color: isCurrentOp
+                                          ? AppTheme.cocoaGold
+                                          : colorScheme.outlineVariant,
+                                      width: isCurrentOp ? 1.8 : 1.0,
+                                    ),
+                                  ),
+                                  child: InkWell(
+                                    key: ValueKey('select_op_card_${op.id}'),
+                                    borderRadius: AppSpacing.borderRadiusSm,
+                                    onTap: () =>
+                                        _confirmAndStartFromOrder(context, op),
+                                    child: Padding(
+                                      padding: EdgeInsets.symmetric(
+                                        horizontal: isTablet ? 14 : 10,
+                                        vertical: isTablet ? 8 : 6,
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Column(
+                                            crossAxisAlignment:
+                                                CrossAxisAlignment.start,
+                                            mainAxisAlignment:
+                                                MainAxisAlignment.center,
+                                            children: [
+                                              Text(
+                                                op.product.name,
+                                                style: theme
+                                                    .textTheme
+                                                    .labelMedium
+                                                    ?.copyWith(
+                                                      fontWeight:
+                                                          FontWeight.w900,
+                                                      fontSize: isTablet
+                                                          ? 13.5
+                                                          : 12,
+                                                      color:
+                                                          colorScheme.onSurface,
+                                                    ),
+                                              ),
+                                              const SizedBox(height: 2),
+                                              Text(
+                                                'Meta: ${op.plannedQty} ovos${op.finishedLotCode != null ? ' • Lote: ${op.finishedLotCode}' : ''}',
+                                                style: theme
+                                                    .textTheme
+                                                    .labelSmall
+                                                    ?.copyWith(
+                                                      fontWeight:
+                                                          FontWeight.w800,
+                                                      fontSize: isTablet
+                                                          ? 11.5
+                                                          : 10,
+                                                      color: AppTheme.cocoaGold,
+                                                      fontFeatures: const [
+                                                        FontFeature.tabularFigures(),
+                                                      ],
+                                                    ),
+                                              ),
+                                            ],
+                                          ),
+                                          const SizedBox(width: 10),
+                                          Icon(
+                                            isCurrentOp
+                                                ? Icons.check_circle_rounded
+                                                : Icons.play_circle_fill_rounded,
+                                            size: isTablet ? 22 : 18,
+                                            color: isCurrentOp
+                                                ? AppTheme.successGreen
+                                                : AppTheme.cocoaGold,
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
                           ),
                         ],
                       ),

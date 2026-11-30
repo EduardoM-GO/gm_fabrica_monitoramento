@@ -4,15 +4,23 @@ import 'package:flutter/foundation.dart';
 import 'package:gm_fabrica_monitoramento/src/core/supabase/supabase_bootstrap.dart';
 import 'package:gm_fabrica_monitoramento/src/domain/models/freezer_model.dart';
 import 'package:gm_fabrica_monitoramento/src/domain/models/product_model.dart';
+import 'package:gm_fabrica_monitoramento/src/domain/models/production_order_model.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
-/// Contrato de busca e sincronização de Produtos (`public.products`) e
-/// Equipamentos (`public.cost_centers` + `public.freezer_sensor_bindings`) no Supabase.
+/// Contrato de busca e sincronização de Produtos (`public.products`),
+/// Ordens de Produção (`public.production_orders`) e Equipamentos
+/// (`public.cost_centers` + `public.freezer_sensor_bindings`) no Supabase.
 abstract interface class CatalogRemoteDatasource {
   bool get isAuthenticated;
   String? get currentUserEmail;
 
   Future<List<ProductModel>> fetchActiveProducts();
+  Future<List<ProductionOrderModel>> fetchActiveProductionOrders();
+  Future<void> updateProductionOrderProgress({
+    required String orderId,
+    required int actualQty,
+    required int scrapQty,
+  });
   Future<List<EquipmentModel>> fetchEquipments();
   Future<List<FreezerSensorBindingModel>> fetchFreezerSensorBindings();
 
@@ -20,6 +28,7 @@ abstract interface class CatalogRemoteDatasource {
 
   void subscribeRealtime({
     VoidCallback? onProductsChanged,
+    VoidCallback? onProductionOrdersChanged,
     VoidCallback? onEquipmentsChanged,
     VoidCallback? onBindingsChanged,
   });
@@ -58,6 +67,72 @@ final class SupabaseCatalogDatasource implements CatalogRemoteDatasource {
       for (final row in rows as List)
         ProductModel.fromSupabaseMap(Map<String, dynamic>.from(row as Map)),
     ];
+  }
+
+  @override
+  Future<List<ProductionOrderModel>> fetchActiveProductionOrders() async {
+    final client = _client;
+    if (client == null) return const [];
+
+    try {
+      final rows = await client
+          .from('production_orders')
+          .select('*, recipes(id, name, version, products(*))')
+          .inFilter('status', ['em_processo', 'planejado'])
+          .order('planned_start_date', ascending: true)
+          .order('created_at', ascending: false);
+
+      final orders = <ProductionOrderModel>[];
+      for (final row in rows as List) {
+        final parsed = ProductionOrderModel.tryFromSupabaseMap(
+          Map<String, dynamic>.from(row as Map),
+        );
+        if (parsed != null) {
+          orders.add(parsed);
+        }
+      }
+
+      // Prioriza OPs 'em_processo' seguidas das agendadas para hoje
+      final now = DateTime.now();
+      orders.sort((a, b) {
+        if (a.isInProgress != b.isInProgress) {
+          return a.isInProgress ? -1 : 1;
+        }
+        final aToday = a.isScheduledForDate(now);
+        final bToday = b.isScheduledForDate(now);
+        if (aToday != bToday) {
+          return aToday ? -1 : 1;
+        }
+        return 0;
+      });
+
+      return orders;
+    } catch (e) {
+      debugPrint('Aviso ao buscar production_orders no Supabase: $e');
+      return const [];
+    }
+  }
+
+  @override
+  Future<void> updateProductionOrderProgress({
+    required String orderId,
+    required int actualQty,
+    required int scrapQty,
+  }) async {
+    final client = _client;
+    if (client == null || orderId.trim().isEmpty) return;
+
+    try {
+      await client
+          .from('production_orders')
+          .update({
+            'actual_qty': actualQty < 0 ? 0 : actualQty,
+            'scrap_qty': scrapQty < 0 ? 0 : scrapQty,
+          })
+          .eq('id', orderId);
+    } catch (e) {
+      debugPrint('Aviso ao atualizar progresso da OP ($orderId) no Supabase: $e');
+    }
   }
 
   @override
@@ -126,6 +201,7 @@ final class SupabaseCatalogDatasource implements CatalogRemoteDatasource {
   @override
   void subscribeRealtime({
     VoidCallback? onProductsChanged,
+    VoidCallback? onProductionOrdersChanged,
     VoidCallback? onEquipmentsChanged,
     VoidCallback? onBindingsChanged,
   }) {
@@ -141,6 +217,15 @@ final class SupabaseCatalogDatasource implements CatalogRemoteDatasource {
         schema: 'public',
         table: 'products',
         callback: (_) => onProductsChanged(),
+      );
+    }
+
+    if (onProductionOrdersChanged != null) {
+      ch.onPostgresChanges(
+        event: PostgresChangeEvent.all,
+        schema: 'public',
+        table: 'production_orders',
+        callback: (_) => onProductionOrdersChanged(),
       );
     }
 

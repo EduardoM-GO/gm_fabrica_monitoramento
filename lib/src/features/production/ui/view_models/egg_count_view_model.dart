@@ -8,6 +8,7 @@ import 'package:gm_fabrica_monitoramento/src/data/websocket/raw_data/room_raw_da
 import 'package:gm_fabrica_monitoramento/src/domain/models/daily_production_accounting_model.dart';
 import 'package:gm_fabrica_monitoramento/src/domain/models/product_model.dart';
 import 'package:gm_fabrica_monitoramento/src/domain/models/production_batch_model.dart';
+import 'package:gm_fabrica_monitoramento/src/domain/models/production_order_model.dart';
 import 'package:gm_fabrica_monitoramento/src/features/production/data/production_repository.dart';
 import 'package:gm_fabrica_monitoramento/src/utils/result.dart';
 import 'package:signals/signals.dart';
@@ -16,14 +17,24 @@ final class EggCountViewModel {
   final ProductionRepository _repository;
   final AudioService? _audioService;
 
-  // --- Signals de Estado do Lote Ativo & Produtos (Supabase -> SQLite) ---
+  // --- Signals de Estado do Lote Ativo, Ordem de Produção (OP) & Produtos (Supabase -> SQLite) ---
   late final Signal<ProductionBatchModel?> activeBatch;
+  late final Signal<ProductionOrderModel?> activeProductionOrder;
+  late final Signal<List<ProductionOrderModel>> availableProductionOrders;
   late final Signal<List<ProductModel>> availableProducts;
   late final Signal<bool> isSyncingProducts;
   late final Signal<String?> productsSyncError;
   late final Computed<bool> hasActiveBatch;
   late final Computed<String> productName;
   late final Signal<int> defaultBoxCapacity;
+
+  // --- Signals da Meta do Dia (Ordem de Produção) ---
+  late final Signal<int> dailyTargetEggs;
+  late final Computed<bool> hasDailyTarget;
+  late final Computed<double> dailyTargetProgress;
+  late final Computed<int> dailyTargetPercent;
+  late final Computed<bool> isDailyTargetReached;
+  late final Signal<bool> isCelebratingGoal;
 
   // --- Signals de Contagem do Lote & Caixa ---
   late final Signal<int> batchManualAdditions;
@@ -61,6 +72,9 @@ final class EggCountViewModel {
 
   // Inscrições e Timers internos
   StreamSubscription? _activeBatchSub;
+  StreamSubscription? _activeOrderSub;
+  StreamSubscription? _targetEggsSub;
+  StreamSubscription? _availableOrdersSub;
   StreamSubscription? _hitEventSub;
   StreamSubscription? _conveyorAlertSub;
   StreamSubscription? _dailyAccountingSub;
@@ -72,8 +86,10 @@ final class EggCountViewModel {
   Timer? _hitAnimationTimer;
   Timer? _rapidPulseClearTimer;
   Timer? _speedTickerTimer;
+  Timer? _goalCelebrationTimer;
 
   final List<DateTime> _recentHitTimestamps = [];
+  final Set<String> _celebratedGoalKeys = {};
   int _lastCompletedBoxes = 0;
   bool _isDisposed = false;
 
@@ -85,6 +101,12 @@ final class EggCountViewModel {
 
   void _initSignals() {
     activeBatch = signal<ProductionBatchModel?>(_repository.currentActiveBatch);
+    activeProductionOrder = signal<ProductionOrderModel?>(
+      _repository.currentActiveProductionOrder,
+    );
+    availableProductionOrders = signal<List<ProductionOrderModel>>(
+      _repository.currentAvailableProductionOrders,
+    );
     availableProducts = signal<List<ProductModel>>(_repository.currentProducts);
     isSyncingProducts = signal<bool>(_repository.isSyncingProducts);
     productsSyncError = signal<String?>(_repository.lastProductsSyncError);
@@ -103,6 +125,30 @@ final class EggCountViewModel {
     dailyDiscardsCount = signal<int>(initialAccounting.discardsCount);
     dailyNetCount = signal<int>(initialAccounting.netCount);
     dailyCompletedBoxes = signal<int>(initialAccounting.completedBoxes);
+
+    // Meta do dia (herdada da Ordem de Produção do Supabase)
+    dailyTargetEggs = signal<int>(_repository.currentActiveTargetEggs);
+    hasDailyTarget = computed<bool>(
+      () => hasActiveBatch.value && dailyTargetEggs.value > 0,
+    );
+    dailyTargetProgress = computed<double>(() {
+      final target = dailyTargetEggs.value;
+      if (target <= 0) return 0.0;
+      return (dailyNetCount.value / target).clamp(0.0, 1.0);
+    });
+    dailyTargetPercent = computed<int>(() {
+      final target = dailyTargetEggs.value;
+      if (target <= 0) return 0;
+      return ((dailyNetCount.value * 100) / target).round().clamp(0, 999);
+    });
+    isDailyTargetReached = computed<bool>(() {
+      final target = dailyTargetEggs.value;
+      return hasActiveBatch.value && target > 0 && dailyNetCount.value >= target;
+    });
+    isCelebratingGoal = signal<bool>(false);
+    if (isDailyTargetReached.value) {
+      _celebratedGoalKeys.add(_currentGoalCelebrationKey());
+    }
 
     // Contagem bruta e contagem efetiva líquida (baseada no Líquido do Dia dividido pelo lote)
     batchManualAdditions = signal<int>(0);
@@ -218,8 +264,52 @@ final class EggCountViewModel {
       ? 'Sala: ${room.temp.toStringAsFixed(1)} °C • ${room.humidity.toStringAsFixed(0)}% UR'
       : 'Sala: --.- °C • --% UR';
 
+  String _currentGoalCelebrationKey() {
+    final orderId = activeProductionOrder.value?.id;
+    final batchId = activeBatch.value?.id ?? 'no_batch';
+    final target = dailyTargetEggs.value;
+    return '${orderId ?? batchId}_$target';
+  }
+
+  void _checkGoalCelebration({
+    required int previousNet,
+    required int currentNet,
+  }) {
+    final target = dailyTargetEggs.value;
+    if (!hasActiveBatch.value || target <= 0) return;
+
+    final key = _currentGoalCelebrationKey();
+    if (previousNet < target &&
+        currentNet >= target &&
+        !_celebratedGoalKeys.contains(key)) {
+      _celebratedGoalKeys.add(key);
+      triggerGoalCelebration();
+    }
+  }
+
+  /// Aciona o modal/overlay festivo de parabéns por meta cumprida (e fecha automaticamente após 7s)
+  void triggerGoalCelebration() {
+    if (_isDisposed) return;
+    isCelebratingGoal.value = true;
+    _audioService?.playGoalCompleted();
+    _goalCelebrationTimer?.cancel();
+    _goalCelebrationTimer = Timer(const Duration(seconds: 7), () {
+      if (!_isDisposed) {
+        isCelebratingGoal.value = false;
+      }
+    });
+  }
+
+  /// Fecha manualmente o modal/overlay de celebração da meta
+  void dismissGoalCelebration() {
+    _goalCelebrationTimer?.cancel();
+    if (!_isDisposed && isCelebratingGoal.value) {
+      isCelebratingGoal.value = false;
+    }
+  }
+
   void _bindRepositoryStreams() {
-    // 1. Acompanhamento reativo do lote ativo
+    // 1. Acompanhamento reativo do lote ativo e da Ordem de Produção (OP)
     _activeBatchSub = _repository.activeBatchStream.listen((batch) {
       activeBatch.value = batch;
       if (batch != null) {
@@ -231,7 +321,26 @@ final class EggCountViewModel {
         _lastCompletedBoxes = currentBoxes;
       } else {
         _lastCompletedBoxes = 0;
+        dismissGoalCelebration();
       }
+    });
+
+    _activeOrderSub = _repository.activeProductionOrderStream.listen((order) {
+      activeProductionOrder.value = order;
+    });
+
+    _targetEggsSub = _repository.activeTargetEggsStream.listen((target) {
+      dailyTargetEggs.value = target;
+      if (target > 0 && dailyNetCount.value >= target) {
+        // Se a OP já veio com meta atingida na abertura/restauração, marca como já celebrada
+        _celebratedGoalKeys.add(_currentGoalCelebrationKey());
+      }
+    });
+
+    _availableOrdersSub = _repository.availableProductionOrdersStream.listen((
+      orders,
+    ) {
+      availableProductionOrders.value = orders;
     });
 
     // 2. Eventos de pulso em tempo real (0ms latência)
@@ -288,6 +397,7 @@ final class EggCountViewModel {
   }
 
   void _updateDailyAccounting(DailyProductionAccountingModel accounting) {
+    final prevNet = dailyNetCount.value;
     batch(() {
       if (dailyGrossCount.value != accounting.grossCount) {
         dailyGrossCount.value = accounting.grossCount;
@@ -302,6 +412,10 @@ final class EggCountViewModel {
         dailyCompletedBoxes.value = accounting.completedBoxes;
       }
     });
+    _checkGoalCelebration(
+      previousNet: prevNet,
+      currentNet: accounting.netCount,
+    );
   }
 
   int _boxDisplayCountForNet(int netValue, int cap, int carry) {
@@ -430,9 +544,45 @@ final class EggCountViewModel {
 
   // --- Comandos do Operador ---
 
-  /// Sincroniza sob demanda a lista de produtos ativos do Supabase
+  /// Sincroniza sob demanda a lista de produtos e Ordens de Produção ativas do Supabase
   Future<Result<List<ProductModel>>> refreshProducts() {
+    unawaited(
+      _repository.refreshProductionOrdersFromSupabase(autoStartIfIdle: false),
+    );
     return _repository.refreshProductsFromSupabase();
+  }
+
+  /// Sincroniza sob demanda as Ordens de Produção (OPs) do Supabase
+  Future<Result<List<ProductionOrderModel>>> refreshProductionOrders({
+    bool autoStartIfIdle = false,
+  }) {
+    return _repository.refreshProductionOrdersFromSupabase(
+      autoStartIfIdle: autoStartIfIdle,
+    );
+  }
+
+  /// Inicia ou troca a produção do dia a partir de uma Ordem de Produção (OP) do ERP,
+  /// definindo seu produto e quantidade planejada (`plannedQty`) como Meta do Dia.
+  Future<Result<ProductionBatchModel>> startFromProductionOrder(
+    ProductionOrderModel order, {
+    int carryOverUnits = 0,
+  }) async {
+    final result = await _repository.startBatchFromProductionOrder(
+      order: order,
+      carryOverUnits: carryOverUnits,
+    );
+    if (result.isOk) {
+      final cap = order.product.defaultBoxCapacity > 0
+          ? order.product.defaultBoxCapacity
+          : 50;
+      batchManualAdditions.value = 0;
+      batchNetAdjustment.value = 0;
+      this.carryOverUnits.value = carryOverUnits.clamp(0, cap - 1);
+      defaultBoxCapacity.value = order.product.defaultBoxCapacity;
+      _lastCompletedBoxes = batchCompletedBoxes.value;
+      _clearVisualHitConfirmation();
+    }
+    return result;
   }
 
   /// Consulta quantos ovos sobraram na última caixa aberta do lote anterior
@@ -533,6 +683,7 @@ final class EggCountViewModel {
     final carry = carryOverUnits.value.clamp(0, boxCap - 1);
 
     if (reason.isAddition) {
+      final prevNet = dailyNetCount.value;
       batchManualAdditions.value += absQty;
       batchNetAdjustment.value += absQty;
       final newNet = (dailyNetCount.value + absQty).clamp(0, 99999999);
@@ -547,6 +698,7 @@ final class EggCountViewModel {
         now: DateTime.now(),
         isManualAdjustment: true,
       );
+      _checkGoalCelebration(previousNet: prevNet, currentNet: newNet);
     } else {
       batchNetAdjustment.value = max(
         -rawProduced,
@@ -580,6 +732,9 @@ final class EggCountViewModel {
   void dispose() {
     _isDisposed = true;
     _activeBatchSub?.cancel();
+    _activeOrderSub?.cancel();
+    _targetEggsSub?.cancel();
+    _availableOrdersSub?.cancel();
     _hitEventSub?.cancel();
     _conveyorAlertSub?.cancel();
     _dailyAccountingSub?.cancel();
@@ -591,5 +746,6 @@ final class EggCountViewModel {
     _hitAnimationTimer?.cancel();
     _rapidPulseClearTimer?.cancel();
     _speedTickerTimer?.cancel();
+    _goalCelebrationTimer?.cancel();
   }
 }
