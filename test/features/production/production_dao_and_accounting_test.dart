@@ -11,6 +11,7 @@ import 'package:gm_fabrica_monitoramento/src/data/websocket/raw_data/enum/type_r
 import 'package:gm_fabrica_monitoramento/src/data/websocket/raw_data/hit_raw_data.dart';
 import 'package:gm_fabrica_monitoramento/src/data/websocket/websocket_service.dart';
 import 'package:gm_fabrica_monitoramento/src/domain/models/product_model.dart';
+import 'package:gm_fabrica_monitoramento/src/domain/models/production_order_model.dart';
 import 'package:gm_fabrica_monitoramento/src/features/production/data/production_repository.dart';
 import 'package:gm_fabrica_monitoramento/src/features/production/ui/view_models/egg_count_view_model.dart';
 
@@ -548,5 +549,202 @@ void main() {
 
       viewModel.dispose();
     });
+
+    test(
+      'Encadeamento de 3 dias em OPs do mesmo produto: Dia 1 (732) -> Dia 2 abre 0/18 e faz 748 (15 caixas) -> Dia 3 abre 0/20 (sobra 30, não 0/2)',
+      () async {
+        final viewModel = EggCountViewModel(repository);
+        final twoDaysAgo = DateTime.now().subtract(const Duration(days: 2));
+        final yesterday = DateTime.now().subtract(const Duration(days: 1));
+
+        // --- DIA 1: OP do Produto X, produz 732 ovos (14 caixas de 50 + 32 na última caixa aberta) ---
+        final opDay1 = ProductionOrderModel(
+          id: 'op_day_1',
+          recipeId: 'rec_1',
+          recipeName: 'Ovo 250g',
+          product: testProduct,
+          plannedQty: 750,
+          status: 'em_processo',
+        );
+        await viewModel.startFromProductionOrder(opDay1);
+        expect(viewModel.carryOverUnits.value, equals(0));
+        expect(viewModel.currentBoxTargetCapacity.value, equals(50));
+
+        fakeWs.rawDataController.add(
+          HitRawData(type: TypeRawDataEnum.hit, totalCount: 732),
+        );
+        await Future.delayed(const Duration(milliseconds: 50));
+        expect(viewModel.dailyNetCount.value, equals(732));
+        expect(viewModel.dailyCompletedBoxes.value, equals(14));
+        expect(viewModel.currentBoxCount.value, equals(32));
+
+        await viewModel.finishActiveBatch();
+        final day1Batches = await db.select(db.productionBatchesTable).get();
+        final batchDay1Id = day1Batches.single.id;
+        await (db.update(
+          db.productionBatchesTable,
+        )..where((b) => b.id.equals(batchDay1Id))).write(
+          ProductionBatchesTableCompanion(
+            startedAt: Value(twoDaysAgo),
+            finishedAt: Value(twoDaysAgo.add(const Duration(hours: 8))),
+          ),
+        );
+        await viewModel.refreshDailyStats();
+
+        // --- DIA 2: Nova OP do Produto X inicia sem passar carryOver manual -> puxa 32 automático (0 / 18) ---
+        final opDay2 = ProductionOrderModel(
+          id: 'op_day_2',
+          recipeId: 'rec_1',
+          recipeName: 'Ovo 250g',
+          product: testProduct,
+          plannedQty: 750,
+          status: 'em_processo',
+        );
+        await viewModel.startFromProductionOrder(opDay2);
+
+        expect(viewModel.carryOverUnits.value, equals(32));
+        expect(viewModel.isCompletingCarryOverBox.value, isTrue);
+        expect(viewModel.currentBoxCount.value, equals(0));
+        expect(viewModel.currentBoxTargetCapacity.value, equals(18));
+        expect(viewModel.dailyNetCount.value, equals(0));
+        expect(viewModel.dailyCompletedBoxes.value, equals(0));
+
+        // Produz 18 ovos no Dia 2 (hardware: 732 -> 750) -> fecha a 1ª caixa!
+        fakeWs.rawDataController.add(
+          HitRawData(type: TypeRawDataEnum.hit, totalCount: 750),
+        );
+        await Future.delayed(const Duration(milliseconds: 50));
+        expect(viewModel.isCompletingCarryOverBox.value, isFalse);
+        expect(viewModel.dailyNetCount.value, equals(18));
+        expect(viewModel.dailyCompletedBoxes.value, equals(1));
+        expect(viewModel.currentBoxCount.value, equals(0));
+        expect(viewModel.currentBoxTargetCapacity.value, equals(50));
+
+        // Produz até completar 748 ovos no Dia 2 (hardware: 732 + 748 = 1480)
+        // (32 + 748) = 780 -> 15 caixas fechadas + 30 ovos na caixa aberta!
+        fakeWs.rawDataController.add(
+          HitRawData(type: TypeRawDataEnum.hit, totalCount: 1480),
+        );
+        await Future.delayed(const Duration(milliseconds: 50));
+        expect(viewModel.dailyNetCount.value, equals(748));
+        expect(viewModel.dailyCompletedBoxes.value, equals(15));
+        expect(viewModel.currentBoxCount.value, equals(30));
+
+        await viewModel.finishActiveBatch();
+        final allAfterDay2 = await db.select(db.productionBatchesTable).get();
+        final batchDay2 = allAfterDay2.firstWhere((b) => b.id != batchDay1Id);
+        await (db.update(
+          db.productionBatchesTable,
+        )..where((b) => b.id.equals(batchDay2.id))).write(
+          ProductionBatchesTableCompanion(
+            startedAt: Value(yesterday),
+            finishedAt: Value(yesterday.add(const Duration(hours: 8))),
+          ),
+        );
+        await viewModel.refreshDailyStats();
+
+        // --- DIA 3: Nova OP do Produto X -> DEVE abrir 0 / 20 (sobra 30), e NÃO 0 / 2! ---
+        final opDay3 = ProductionOrderModel(
+          id: 'op_day_3',
+          recipeId: 'rec_1',
+          recipeName: 'Ovo 250g',
+          product: testProduct,
+          plannedQty: 600,
+          status: 'em_processo',
+        );
+        await viewModel.startFromProductionOrder(opDay3);
+
+        expect(viewModel.carryOverUnits.value, equals(30));
+        expect(viewModel.isCompletingCarryOverBox.value, isTrue);
+        expect(viewModel.currentBoxCount.value, equals(0));
+        expect(viewModel.currentBoxTargetCapacity.value, equals(20));
+
+        viewModel.dispose();
+      },
+    );
+
+    test(
+      'Ajustar 1ª caixa ao vivo ou voltar ao normal atualiza SQLite e afeta corretamente o próximo dia; troca de produto no mesmo dia isola as caixas',
+      () async {
+        final viewModel = EggCountViewModel(repository);
+        final yesterday = DateTime.now().subtract(const Duration(days: 1));
+
+        // Dia 1: produz 732 de prod_1 -> sobra 32
+        await viewModel.startBatch(testProduct);
+        fakeWs.rawDataController.add(
+          HitRawData(type: TypeRawDataEnum.hit, totalCount: 732),
+        );
+        await Future.delayed(const Duration(milliseconds: 50));
+        await viewModel.finishActiveBatch();
+
+        await db.update(db.productionBatchesTable).write(
+          ProductionBatchesTableCompanion(
+            startedAt: Value(yesterday),
+            finishedAt: Value(yesterday.add(const Duration(hours: 6))),
+          ),
+        );
+        await viewModel.refreshDailyStats();
+
+        // Dia 2 manhã: faz outro produto (prod_2, caixa 30) com 14 ovos -> começa 0 / 30 (não puxa sobra de prod_1!)
+        final prod2 = ProductModel(
+          id: 'prod_2',
+          name: 'Ovo Branco 400g',
+          category: 'ovos',
+          unitWeightGrams: 400,
+          defaultBoxCapacity: 30,
+        );
+        await viewModel.startBatch(prod2);
+        expect(viewModel.carryOverUnits.value, equals(0));
+        expect(viewModel.currentBoxTargetCapacity.value, equals(30));
+
+        fakeWs.rawDataController.add(
+          HitRawData(type: TypeRawDataEnum.hit, totalCount: 746),
+        );
+        await Future.delayed(const Duration(milliseconds: 50));
+        expect(viewModel.dailyNetCount.value, equals(14));
+        expect(viewModel.currentBoxCount.value, equals(14));
+
+        // Dia 2 tarde: troca para prod_1 -> puxa automaticamente os 32 do Dia 1 de prod_1 (0 / 18),
+        // zerando a caixa atual para prod_1 sem misturar com os 14 de prod_2!
+        await viewModel.switchProduct(testProduct);
+        expect(viewModel.carryOverUnits.value, equals(32));
+        expect(viewModel.isCompletingCarryOverBox.value, isTrue);
+        expect(viewModel.currentBoxCount.value, equals(0));
+        expect(viewModel.currentBoxTargetCapacity.value, equals(18));
+        expect(viewModel.dailyNetCount.value, equals(14));
+
+        // Operador decide voltar a 1ª caixa ao normal (0 / 50) e produz 748 ovos de prod_1 (hardware: 746 + 748 = 1494)
+        await viewModel.resetFirstBoxToNormal();
+        expect(viewModel.carryOverUnits.value, equals(0));
+        expect(viewModel.currentBoxTargetCapacity.value, equals(50));
+
+        fakeWs.rawDataController.add(
+          HitRawData(type: TypeRawDataEnum.hit, totalCount: 1494),
+        );
+        await Future.delayed(const Duration(milliseconds: 50));
+        // Como voltou ao normal (carry = 0), 748 % 50 = 48 na caixa aberta!
+        expect(viewModel.currentBoxCount.value, equals(48));
+        expect(viewModel.batchCompletedBoxes.value, equals(14));
+
+        await viewModel.finishActiveBatch();
+
+        // Verifica que na próxima abertura de prod_1, como o operador zerou o carry no lote anterior,
+        // a sobra agora é 48 (0 / 2)!
+        final remProd1 = await viewModel.getLastOpenBoxRemainder(
+          productId: testProduct.id,
+          targetBoxCapacity: 50,
+        );
+        expect(remProd1.valueOrThrow.carryOverUnits, equals(48));
+
+        // E prod_2 continua com sua própria sobra intacta de 14 ovos!
+        final remProd2 = await viewModel.getLastOpenBoxRemainder(
+          productId: prod2.id,
+          targetBoxCapacity: 30,
+        );
+        expect(remProd2.valueOrThrow.carryOverUnits, equals(14));
+
+        viewModel.dispose();
+      },
+    );
   });
 }

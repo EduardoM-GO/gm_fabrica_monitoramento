@@ -1097,6 +1097,18 @@ class $ProductionBatchesTableTable extends ProductionBatchesTable
     type: DriftSqlType.int,
     requiredDuringInsert: false,
   );
+  static const VerificationMeta _carryOverUnitsMeta = const VerificationMeta(
+    'carryOverUnits',
+  );
+  @override
+  late final GeneratedColumn<int> carryOverUnits = GeneratedColumn<int>(
+    'carry_over_units',
+    aliasedName,
+    false,
+    type: DriftSqlType.int,
+    requiredDuringInsert: false,
+    defaultValue: const Constant(0),
+  );
   static const VerificationMeta _startedAtMeta = const VerificationMeta(
     'startedAt',
   );
@@ -1127,6 +1139,7 @@ class $ProductionBatchesTableTable extends ProductionBatchesTable
     productId,
     initialHardwareCount,
     finalHardwareCount,
+    carryOverUnits,
     startedAt,
     finishedAt,
   ];
@@ -1175,6 +1188,15 @@ class $ProductionBatchesTableTable extends ProductionBatchesTable
         ),
       );
     }
+    if (data.containsKey('carry_over_units')) {
+      context.handle(
+        _carryOverUnitsMeta,
+        carryOverUnits.isAcceptableOrUnknown(
+          data['carry_over_units']!,
+          _carryOverUnitsMeta,
+        ),
+      );
+    }
     if (data.containsKey('started_at')) {
       context.handle(
         _startedAtMeta,
@@ -1218,6 +1240,10 @@ class $ProductionBatchesTableTable extends ProductionBatchesTable
         DriftSqlType.int,
         data['${effectivePrefix}final_hardware_count'],
       ),
+      carryOverUnits: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}carry_over_units'],
+      )!,
       startedAt: attachedDatabase.typeMapping.read(
         DriftSqlType.dateTime,
         data['${effectivePrefix}started_at'],
@@ -1244,6 +1270,7 @@ class ProductionBatch extends DataClass implements Insertable<ProductionBatch> {
   final String productId;
   final int initialHardwareCount;
   final int? finalHardwareCount;
+  final int carryOverUnits;
   final DateTime startedAt;
   final DateTime? finishedAt;
   const ProductionBatch({
@@ -1252,6 +1279,7 @@ class ProductionBatch extends DataClass implements Insertable<ProductionBatch> {
     required this.productId,
     required this.initialHardwareCount,
     this.finalHardwareCount,
+    required this.carryOverUnits,
     required this.startedAt,
     this.finishedAt,
   });
@@ -1269,6 +1297,7 @@ class ProductionBatch extends DataClass implements Insertable<ProductionBatch> {
     if (!nullToAbsent || finalHardwareCount != null) {
       map['final_hardware_count'] = Variable<int>(finalHardwareCount);
     }
+    map['carry_over_units'] = Variable<int>(carryOverUnits);
     map['started_at'] = Variable<DateTime>(startedAt);
     if (!nullToAbsent || finishedAt != null) {
       map['finished_at'] = Variable<DateTime>(finishedAt);
@@ -1285,6 +1314,7 @@ class ProductionBatch extends DataClass implements Insertable<ProductionBatch> {
       finalHardwareCount: finalHardwareCount == null && nullToAbsent
           ? const Value.absent()
           : Value(finalHardwareCount),
+      carryOverUnits: Value(carryOverUnits),
       startedAt: Value(startedAt),
       finishedAt: finishedAt == null && nullToAbsent
           ? const Value.absent()
@@ -1307,6 +1337,7 @@ class ProductionBatch extends DataClass implements Insertable<ProductionBatch> {
         json['initialHardwareCount'],
       ),
       finalHardwareCount: serializer.fromJson<int?>(json['finalHardwareCount']),
+      carryOverUnits: serializer.fromJson<int>(json['carryOverUnits']),
       startedAt: serializer.fromJson<DateTime>(json['startedAt']),
       finishedAt: serializer.fromJson<DateTime?>(json['finishedAt']),
     );
@@ -1322,6 +1353,7 @@ class ProductionBatch extends DataClass implements Insertable<ProductionBatch> {
       'productId': serializer.toJson<String>(productId),
       'initialHardwareCount': serializer.toJson<int>(initialHardwareCount),
       'finalHardwareCount': serializer.toJson<int?>(finalHardwareCount),
+      'carryOverUnits': serializer.toJson<int>(carryOverUnits),
       'startedAt': serializer.toJson<DateTime>(startedAt),
       'finishedAt': serializer.toJson<DateTime?>(finishedAt),
     };
@@ -1333,6 +1365,7 @@ class ProductionBatch extends DataClass implements Insertable<ProductionBatch> {
     String? productId,
     int? initialHardwareCount,
     Value<int?> finalHardwareCount = const Value.absent(),
+    int? carryOverUnits,
     DateTime? startedAt,
     Value<DateTime?> finishedAt = const Value.absent(),
   }) => ProductionBatch(
@@ -1343,6 +1376,7 @@ class ProductionBatch extends DataClass implements Insertable<ProductionBatch> {
     finalHardwareCount: finalHardwareCount.present
         ? finalHardwareCount.value
         : this.finalHardwareCount,
+    carryOverUnits: carryOverUnits ?? this.carryOverUnits,
     startedAt: startedAt ?? this.startedAt,
     finishedAt: finishedAt.present ? finishedAt.value : this.finishedAt,
   );
@@ -1359,6 +1393,9 @@ class ProductionBatch extends DataClass implements Insertable<ProductionBatch> {
       finalHardwareCount: data.finalHardwareCount.present
           ? data.finalHardwareCount.value
           : this.finalHardwareCount,
+      carryOverUnits: data.carryOverUnits.present
+          ? data.carryOverUnits.value
+          : this.carryOverUnits,
       startedAt: data.startedAt.present ? data.startedAt.value : this.startedAt,
       finishedAt: data.finishedAt.present
           ? data.finishedAt.value
@@ -1374,6 +1411,7 @@ class ProductionBatch extends DataClass implements Insertable<ProductionBatch> {
           ..write('productId: $productId, ')
           ..write('initialHardwareCount: $initialHardwareCount, ')
           ..write('finalHardwareCount: $finalHardwareCount, ')
+          ..write('carryOverUnits: $carryOverUnits, ')
           ..write('startedAt: $startedAt, ')
           ..write('finishedAt: $finishedAt')
           ..write(')'))
@@ -1387,6 +1425,7 @@ class ProductionBatch extends DataClass implements Insertable<ProductionBatch> {
     productId,
     initialHardwareCount,
     finalHardwareCount,
+    carryOverUnits,
     startedAt,
     finishedAt,
   );
@@ -1399,6 +1438,7 @@ class ProductionBatch extends DataClass implements Insertable<ProductionBatch> {
           other.productId == this.productId &&
           other.initialHardwareCount == this.initialHardwareCount &&
           other.finalHardwareCount == this.finalHardwareCount &&
+          other.carryOverUnits == this.carryOverUnits &&
           other.startedAt == this.startedAt &&
           other.finishedAt == this.finishedAt);
 }
@@ -1409,6 +1449,7 @@ class ProductionBatchesTableCompanion extends UpdateCompanion<ProductionBatch> {
   final Value<String> productId;
   final Value<int> initialHardwareCount;
   final Value<int?> finalHardwareCount;
+  final Value<int> carryOverUnits;
   final Value<DateTime> startedAt;
   final Value<DateTime?> finishedAt;
   final Value<int> rowid;
@@ -1418,6 +1459,7 @@ class ProductionBatchesTableCompanion extends UpdateCompanion<ProductionBatch> {
     this.productId = const Value.absent(),
     this.initialHardwareCount = const Value.absent(),
     this.finalHardwareCount = const Value.absent(),
+    this.carryOverUnits = const Value.absent(),
     this.startedAt = const Value.absent(),
     this.finishedAt = const Value.absent(),
     this.rowid = const Value.absent(),
@@ -1428,6 +1470,7 @@ class ProductionBatchesTableCompanion extends UpdateCompanion<ProductionBatch> {
     required String productId,
     required int initialHardwareCount,
     this.finalHardwareCount = const Value.absent(),
+    this.carryOverUnits = const Value.absent(),
     this.startedAt = const Value.absent(),
     this.finishedAt = const Value.absent(),
     this.rowid = const Value.absent(),
@@ -1440,6 +1483,7 @@ class ProductionBatchesTableCompanion extends UpdateCompanion<ProductionBatch> {
     Expression<String>? productId,
     Expression<int>? initialHardwareCount,
     Expression<int>? finalHardwareCount,
+    Expression<int>? carryOverUnits,
     Expression<DateTime>? startedAt,
     Expression<DateTime>? finishedAt,
     Expression<int>? rowid,
@@ -1452,6 +1496,7 @@ class ProductionBatchesTableCompanion extends UpdateCompanion<ProductionBatch> {
         'initial_hardware_count': initialHardwareCount,
       if (finalHardwareCount != null)
         'final_hardware_count': finalHardwareCount,
+      if (carryOverUnits != null) 'carry_over_units': carryOverUnits,
       if (startedAt != null) 'started_at': startedAt,
       if (finishedAt != null) 'finished_at': finishedAt,
       if (rowid != null) 'rowid': rowid,
@@ -1464,6 +1509,7 @@ class ProductionBatchesTableCompanion extends UpdateCompanion<ProductionBatch> {
     Value<String>? productId,
     Value<int>? initialHardwareCount,
     Value<int?>? finalHardwareCount,
+    Value<int>? carryOverUnits,
     Value<DateTime>? startedAt,
     Value<DateTime?>? finishedAt,
     Value<int>? rowid,
@@ -1474,6 +1520,7 @@ class ProductionBatchesTableCompanion extends UpdateCompanion<ProductionBatch> {
       productId: productId ?? this.productId,
       initialHardwareCount: initialHardwareCount ?? this.initialHardwareCount,
       finalHardwareCount: finalHardwareCount ?? this.finalHardwareCount,
+      carryOverUnits: carryOverUnits ?? this.carryOverUnits,
       startedAt: startedAt ?? this.startedAt,
       finishedAt: finishedAt ?? this.finishedAt,
       rowid: rowid ?? this.rowid,
@@ -1502,6 +1549,9 @@ class ProductionBatchesTableCompanion extends UpdateCompanion<ProductionBatch> {
     if (finalHardwareCount.present) {
       map['final_hardware_count'] = Variable<int>(finalHardwareCount.value);
     }
+    if (carryOverUnits.present) {
+      map['carry_over_units'] = Variable<int>(carryOverUnits.value);
+    }
     if (startedAt.present) {
       map['started_at'] = Variable<DateTime>(startedAt.value);
     }
@@ -1522,6 +1572,7 @@ class ProductionBatchesTableCompanion extends UpdateCompanion<ProductionBatch> {
           ..write('productId: $productId, ')
           ..write('initialHardwareCount: $initialHardwareCount, ')
           ..write('finalHardwareCount: $finalHardwareCount, ')
+          ..write('carryOverUnits: $carryOverUnits, ')
           ..write('startedAt: $startedAt, ')
           ..write('finishedAt: $finishedAt, ')
           ..write('rowid: $rowid')
@@ -5718,6 +5769,7 @@ typedef $$ProductionBatchesTableTableCreateCompanionBuilder =
       required String productId,
       required int initialHardwareCount,
       Value<int?> finalHardwareCount,
+      Value<int> carryOverUnits,
       Value<DateTime> startedAt,
       Value<DateTime?> finishedAt,
       Value<int> rowid,
@@ -5729,6 +5781,7 @@ typedef $$ProductionBatchesTableTableUpdateCompanionBuilder =
       Value<String> productId,
       Value<int> initialHardwareCount,
       Value<int?> finalHardwareCount,
+      Value<int> carryOverUnits,
       Value<DateTime> startedAt,
       Value<DateTime?> finishedAt,
       Value<int> rowid,
@@ -5766,6 +5819,11 @@ class $$ProductionBatchesTableTableFilterComposer
 
   ColumnFilters<int> get finalHardwareCount => $composableBuilder(
     column: $table.finalHardwareCount,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get carryOverUnits => $composableBuilder(
+    column: $table.carryOverUnits,
     builder: (column) => ColumnFilters(column),
   );
 
@@ -5814,6 +5872,11 @@ class $$ProductionBatchesTableTableOrderingComposer
     builder: (column) => ColumnOrderings(column),
   );
 
+  ColumnOrderings<int> get carryOverUnits => $composableBuilder(
+    column: $table.carryOverUnits,
+    builder: (column) => ColumnOrderings(column),
+  );
+
   ColumnOrderings<DateTime> get startedAt => $composableBuilder(
     column: $table.startedAt,
     builder: (column) => ColumnOrderings(column),
@@ -5853,6 +5916,11 @@ class $$ProductionBatchesTableTableAnnotationComposer
 
   GeneratedColumn<int> get finalHardwareCount => $composableBuilder(
     column: $table.finalHardwareCount,
+    builder: (column) => column,
+  );
+
+  GeneratedColumn<int> get carryOverUnits => $composableBuilder(
+    column: $table.carryOverUnits,
     builder: (column) => column,
   );
 
@@ -5916,6 +5984,7 @@ class $$ProductionBatchesTableTableTableManager
                 Value<String> productId = const Value.absent(),
                 Value<int> initialHardwareCount = const Value.absent(),
                 Value<int?> finalHardwareCount = const Value.absent(),
+                Value<int> carryOverUnits = const Value.absent(),
                 Value<DateTime> startedAt = const Value.absent(),
                 Value<DateTime?> finishedAt = const Value.absent(),
                 Value<int> rowid = const Value.absent(),
@@ -5925,6 +5994,7 @@ class $$ProductionBatchesTableTableTableManager
                 productId: productId,
                 initialHardwareCount: initialHardwareCount,
                 finalHardwareCount: finalHardwareCount,
+                carryOverUnits: carryOverUnits,
                 startedAt: startedAt,
                 finishedAt: finishedAt,
                 rowid: rowid,
@@ -5936,6 +6006,7 @@ class $$ProductionBatchesTableTableTableManager
                 required String productId,
                 required int initialHardwareCount,
                 Value<int?> finalHardwareCount = const Value.absent(),
+                Value<int> carryOverUnits = const Value.absent(),
                 Value<DateTime> startedAt = const Value.absent(),
                 Value<DateTime?> finishedAt = const Value.absent(),
                 Value<int> rowid = const Value.absent(),
@@ -5945,6 +6016,7 @@ class $$ProductionBatchesTableTableTableManager
                 productId: productId,
                 initialHardwareCount: initialHardwareCount,
                 finalHardwareCount: finalHardwareCount,
+                carryOverUnits: carryOverUnits,
                 startedAt: startedAt,
                 finishedAt: finishedAt,
                 rowid: rowid,

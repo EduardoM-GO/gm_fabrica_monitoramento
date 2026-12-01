@@ -148,6 +148,7 @@ final class ProductionDao extends DatabaseAccessor<AppDatabase>
   Future<Result<ProductionBatchModel>> startBatch({
     required ProductModel product,
     int? currentHardwareCount,
+    int carryOverUnits = 0,
   }) => Result.catchInAsync(
     fn: () async {
       // Garante que o produto exista na tabela para respeitar a Foreign Key
@@ -176,10 +177,16 @@ final class ProductionDao extends DatabaseAccessor<AppDatabase>
         }
       }
 
+      final boxCap = product.defaultBoxCapacity > 0
+          ? product.defaultBoxCapacity
+          : 50;
+      final safeCarryOver = carryOverUnits.clamp(0, boxCap > 1 ? boxCap - 1 : 0);
+
       final batch = ProductionBatchModel(
         product: product,
         initialQuantity: initialCount,
         actualQuantity: initialCount,
+        carryOverUnits: safeCarryOver,
         startedAt: DateTime.now(),
       );
 
@@ -189,6 +196,7 @@ final class ProductionDao extends DatabaseAccessor<AppDatabase>
           productId: batch.product.id,
           initialHardwareCount: batch.initialQuantity,
           finalHardwareCount: Value(batch.actualQuantity),
+          carryOverUnits: Value(batch.carryOverUnits),
           startedAt: Value(batch.startedAt),
         ),
       );
@@ -224,30 +232,40 @@ final class ProductionDao extends DatabaseAccessor<AppDatabase>
   );
 
   /// Calcula quantos ovos ficaram na última caixa incompleta (sobra < capacidade da caixa)
-  /// do último lote encerrado (priorizando o mesmo [productId], ou o último lote geral).
-  Future<Result<({int carryOverUnits, String? sourceProductName})>>
+  /// do último lote encerrado do MESMO [productId], somando a sobra inicial daquele lote:
+  /// `(lastBatch.carryOverUnits + netProduced) % boxCap`.
+  Future<
+    Result<({int carryOverUnits, String? sourceProductName, bool hasLocalHistory})>
+  >
   getLastOpenBoxRemainder({
     String? productId,
     int? targetBoxCapacity,
+    Map<String, int> legacyCarryOverByBatchId = const {},
   }) => Result.catchInAsync(
     fn: () async {
-      // 1. Tenta buscar o último lote concluído deste produto específico
-      ProductionBatch? lastBatch;
-      if (productId != null) {
-        lastBatch = (await getLastCompletedBatch(
-          productId: productId,
-        )).valueOrNull;
+      if (productId == null || productId.trim().isEmpty) {
+        return (
+          carryOverUnits: 0,
+          sourceProductName: null,
+          hasLocalHistory: false,
+        );
       }
-      // 2. Fallback: último lote concluído geral
-      lastBatch ??= (await getLastCompletedBatch()).valueOrNull;
+
+      final lastBatch = (await getLastCompletedBatch(
+        productId: productId,
+      )).valueOrNull;
 
       if (lastBatch == null) {
-        return (carryOverUnits: 0, sourceProductName: null);
+        return (
+          carryOverUnits: 0,
+          sourceProductName: null,
+          hasLocalHistory: false,
+        );
       }
 
       final prodRow = await (select(
         productsTable,
-      )..where((p) => p.id.equals(lastBatch!.productId))).getSingleOrNull();
+      )..where((p) => p.id.equals(lastBatch.productId))).getSingleOrNull();
 
       final boxCap =
           targetBoxCapacity ??
@@ -255,7 +273,11 @@ final class ProductionDao extends DatabaseAccessor<AppDatabase>
               ? prodRow.defaultBoxCapacity
               : 50);
       if (boxCap <= 0) {
-        return (carryOverUnits: 0, sourceProductName: prodRow?.name);
+        return (
+          carryOverUnits: 0,
+          sourceProductName: prodRow?.name,
+          hasLocalHistory: true,
+        );
       }
 
       final endCount =
@@ -267,12 +289,21 @@ final class ProductionDao extends DatabaseAccessor<AppDatabase>
 
       final adjs = await (select(
         batchAdjustmentsTable,
-      )..where((a) => a.batchId.equals(lastBatch!.id))).get();
+      )..where((a) => a.batchId.equals(lastBatch.id))).get();
       final netDelta = adjs.fold<int>(0, (sum, a) => sum + a.deltaQty);
       final netProduced = (gross + netDelta).clamp(0, 99999999);
-      final remainder = netProduced % boxCap;
 
-      return (carryOverUnits: remainder, sourceProductName: prodRow?.name);
+      final persistedCarry = lastBatch.carryOverUnits > 0
+          ? lastBatch.carryOverUnits
+          : (legacyCarryOverByBatchId[lastBatch.id] ?? 0);
+      final safeBatchCarry = persistedCarry.clamp(0, boxCap - 1);
+      final remainder = (safeBatchCarry + netProduced) % boxCap;
+
+      return (
+        carryOverUnits: remainder,
+        sourceProductName: prodRow?.name,
+        hasLocalHistory: true,
+      );
     },
     tag: 'ProductionDao.getLastOpenBoxRemainder',
   );
@@ -335,6 +366,7 @@ final class ProductionDao extends DatabaseAccessor<AppDatabase>
         product: _rowToProductModel(product),
         initialQuantity: batch.initialHardwareCount,
         actualQuantity: resolvedActual,
+        carryOverUnits: batch.carryOverUnits,
         startedAt: batch.startedAt,
         finishedAt: batch.finishedAt,
       );
@@ -369,11 +401,54 @@ final class ProductionDao extends DatabaseAccessor<AppDatabase>
         product: _rowToProductModel(product),
         initialQuantity: batch.initialHardwareCount,
         actualQuantity: batch.finalHardwareCount ?? batch.initialHardwareCount,
+        carryOverUnits: batch.carryOverUnits,
         startedAt: batch.startedAt,
         finishedAt: batch.finishedAt,
       );
     });
   }
+
+  /// Atualiza a sobra da 1ª caixa (`carryOverUnits`) de um lote no SQLite
+  Future<Result<Unit>> updateBatchCarryOver({
+    required String batchId,
+    required int carryOverUnits,
+  }) => Result.catchInAsync(
+    fn: () async {
+      await (update(
+        productionBatchesTable,
+      )..where((b) => b.id.equals(batchId))).write(
+        ProductionBatchesTableCompanion(
+          carryOverUnits: Value(carryOverUnits < 0 ? 0 : carryOverUnits),
+          syncStatus: const Value(SyncStatusEnum.updating),
+        ),
+      );
+      return unit;
+    },
+    tag: 'ProductionDao.updateBatchCarryOver',
+  );
+
+  /// Obtém o resumo de ajustes manuais (+ adições e - descartes) de um lote específico
+  Future<Result<({int additions, int discards, int netDelta})>>
+  getBatchAdjustmentsSummary(String batchId) => Result.catchInAsync(
+    fn: () async {
+      final adjs = await (select(
+        batchAdjustmentsTable,
+      )..where((a) => a.batchId.equals(batchId))).get();
+      int additions = 0;
+      int discards = 0;
+      int netDelta = 0;
+      for (final a in adjs) {
+        netDelta += a.deltaQty;
+        if (a.deltaQty > 0) {
+          additions += a.deltaQty;
+        } else if (a.deltaQty < 0) {
+          discards += a.deltaQty.abs();
+        }
+      }
+      return (additions: additions, discards: discards, netDelta: netDelta);
+    },
+    tag: 'ProductionDao.getBatchAdjustmentsSummary',
+  );
 
   /// Atualiza o progresso em segundo plano (finalHardwareCount parcial) do lote ativo
   Future<Result<Unit>> updateBatchProgress({
@@ -490,6 +565,8 @@ final class ProductionDao extends DatabaseAccessor<AppDatabase>
   Future<Result<DailyProductionAccountingModel>> getDailyAccounting({
     DateTime? date,
     Map<String, int> carryOverByBatchId = const {},
+    String? activeBatchId,
+    int activeBatchUncountedDiscardOffset = 0,
   }) => Result.catchInAsync(
     fn: () async {
       final targetDate = date ?? DateTime.now();
@@ -566,14 +643,20 @@ final class ProductionDao extends DatabaseAccessor<AppDatabase>
           0,
           99999999,
         );
-        final batchNet = (batchGross + (netDeltaByBatch[b.id] ?? 0)).clamp(
-          0,
-          99999999,
-        );
+        final extraOffset =
+            (activeBatchId != null && b.id == activeBatchId)
+                ? activeBatchUncountedDiscardOffset
+                : 0;
+        final batchNet =
+            (batchGross + (netDeltaByBatch[b.id] ?? 0) + extraOffset).clamp(
+              0,
+              99999999,
+            );
         final boxCap = p.defaultBoxCapacity > 0
             ? p.defaultBoxCapacity
             : (p.unitWeightGrams >= 500 ? 40 : 50);
-        final carryOver = (carryOverByBatchId[b.id] ?? 0).clamp(0, boxCap - 1);
+        final rawCarry = carryOverByBatchId[b.id] ?? b.carryOverUnits;
+        final carryOver = rawCarry.clamp(0, boxCap - 1);
         completedBoxes += ((batchNet + carryOver) ~/ boxCap);
       }
 

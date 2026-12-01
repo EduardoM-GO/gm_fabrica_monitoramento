@@ -70,6 +70,7 @@ final class WidgetTestFakeWs implements WebsocketService {
 final class FakeSupabaseCatalogDatasource implements CatalogRemoteDatasource {
   final List<ProductModel> remoteProducts;
   final List<ProductionOrderModel> remoteProductionOrders;
+  final List<ProductionOrderModel> historicalProductionOrders;
   final List<EquipmentModel> remoteEquipments;
   final List<FreezerSensorBindingModel> savedBindings;
   final Map<String, ({int actualQty, int scrapQty})> updatedOrderProgress = {};
@@ -78,6 +79,7 @@ final class FakeSupabaseCatalogDatasource implements CatalogRemoteDatasource {
     required this.remoteProducts,
     required this.remoteEquipments,
     this.remoteProductionOrders = const [],
+    this.historicalProductionOrders = const [],
     List<FreezerSensorBindingModel>? initialBindings,
   }) : savedBindings = List<FreezerSensorBindingModel>.from(
          initialBindings ?? const [],
@@ -95,6 +97,20 @@ final class FakeSupabaseCatalogDatasource implements CatalogRemoteDatasource {
   @override
   Future<List<ProductionOrderModel>> fetchActiveProductionOrders() async =>
       remoteProductionOrders;
+
+  @override
+  Future<ProductionOrderModel?> fetchLatestPreviousOrderWithProduction({
+    required String productId,
+    String? excludeOrderId,
+  }) async {
+    final all = [...historicalProductionOrders, ...remoteProductionOrders];
+    for (final o in all) {
+      if (o.product.id != productId) continue;
+      if (excludeOrderId != null && o.id == excludeOrderId) continue;
+      if (o.actualQty > 0) return o;
+    }
+    return null;
+  }
 
   @override
   Future<void> updateProductionOrderProgress({
@@ -794,6 +810,174 @@ void main() {
       // Aguarda debounce de 2s do sync de progresso da OP
       await tester.pump(const Duration(seconds: 3));
       expect(fakeSupabaseCatalog.updatedOrderProgress['op-2026-001']?.actualQty, 4);
+
+      eggViewModel.dispose();
+      freezerViewModel.dispose();
+      settingsViewModel.dispose();
+      freezerRepo.dispose();
+      productionRepo.dispose();
+      await fakeWs.dispose();
+      await db.close();
+    },
+  );
+
+  testWidgets(
+    'OP auto-applies previous day box remainder (732 -> 0/18) and lets operator adjust remaining first-box eggs or reset to normal (50) without overflow',
+    (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      final fakeWs = WidgetTestFakeWs();
+      final audioService = AudioService(isMuted: true);
+
+      final product = ProductModel.fromSupabaseMap({
+        'id': '11111111-1111-4111-8111-111111111111',
+        'name': 'Ovo Ao Leite 250g',
+        'category': 'ovos',
+        'is_active': true,
+      });
+
+      // Fallback de OP anterior concluída ontem com 732 ovos (sobra 32 -> faltam 18 na 1ª caixa)
+      final yesterdayOp = ProductionOrderModel(
+        id: 'op-yesterday-732',
+        recipeId: 'rec-001',
+        recipeName: 'Ovo Ao Leite 250g (v1)',
+        product: product,
+        plannedQty: 800,
+        actualQty: 732,
+        status: 'concluido',
+      );
+
+      final todayOp = ProductionOrderModel(
+        id: 'op-today-continue',
+        recipeId: 'rec-001',
+        recipeName: 'Ovo Ao Leite 250g (v1)',
+        product: product,
+        plannedQty: 750,
+        status: 'em_processo',
+        plannedStartDate: DateTime.now(),
+      );
+
+      final fakeSupabaseCatalog = FakeSupabaseCatalogDatasource(
+        remoteProducts: [product],
+        remoteEquipments: const [],
+        remoteProductionOrders: [todayOp],
+        historicalProductionOrders: [yesterdayOp],
+      );
+
+      final settingsViewModel = SettingsViewModel(
+        wsService: fakeWs,
+        audioService: audioService,
+      );
+      final productionRepo = ProductionRepository(
+        db.productionDao,
+        fakeWs,
+        remoteDatasource: fakeSupabaseCatalog,
+      );
+      await productionRepo.ready;
+
+      final freezerRepo = FreezerRepository(
+        freezerDao: db.freezerDao,
+        wsService: fakeWs,
+        productionRepo: productionRepo,
+        engine: const FreezerAdaptiveEngine(),
+        remoteDatasource: fakeSupabaseCatalog,
+      );
+      await freezerRepo.ready;
+
+      final eggViewModel = EggCountViewModel(
+        productionRepo,
+        audioService: audioService,
+      );
+      final freezerViewModel = FreezerMonitoringViewModel(
+        freezerRepo,
+        audioService: audioService,
+      );
+
+      // Testa na menor resolução Kiosk suportada (Samsung Galaxy A05 Landscape 1600x720 @ DPR 1.9)
+      tester.view.physicalSize = const Size(1600, 720);
+      tester.view.devicePixelRatio = 1.9;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            Provider<AppDatabase>.value(value: db),
+            Provider<CatalogRemoteDatasource>.value(value: fakeSupabaseCatalog),
+            Provider<WebsocketService>.value(value: fakeWs),
+            Provider<AudioService>.value(value: audioService),
+            Provider<ProductionRepository>.value(value: productionRepo),
+            Provider<FreezerRepository>.value(value: freezerRepo),
+            Provider<SettingsViewModel>.value(value: settingsViewModel),
+            Provider<EggCountViewModel>.value(value: eggViewModel),
+            Provider<FreezerMonitoringViewModel>.value(value: freezerViewModel),
+          ],
+          child: MaterialApp(
+            theme: AppTheme.darkTheme,
+            home: const DashboardView(),
+          ),
+        ),
+      );
+
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+
+      // 1. Por padrão iniciou automaticamente com 0 / 18 (+32 da caixa anterior)
+      expect(eggViewModel.carryOverUnits.value, 32);
+      expect(eggViewModel.currentBoxTargetCapacity.value, 18);
+      expect(find.text('/ 18'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('carry_over_first_box_strip')),
+        findsOneWidget,
+      );
+
+      // 2. Passa 1 ovo na esteira -> continua mostrando a faixa da 1ª caixa junto com o badge de confirmação, sem overflow!
+      fakeWs.rawDataController.add(
+        HitRawData(type: TypeRawDataEnum.hit, totalCount: 1),
+      );
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(tester.takeException(), isNull);
+      expect(eggViewModel.currentBoxCount.value, 1);
+      expect(
+        find.byKey(const ValueKey('carry_over_first_box_strip')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('egg_last_hit_confirmation_badge')),
+        findsOneWidget,
+      );
+
+      // 3. Clica em "Ajustar" no card principal e muda "Faltam na 1ª caixa" de 18 para 15 (= 35 na caixa)
+      await tester.tap(find.byKey(const ValueKey('card_adjust_first_box_btn')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('first_box_adjust_dialog')),
+        findsOneWidget,
+      );
+
+      await tester.enterText(
+        find.byKey(const ValueKey('first_box_target_input')),
+        '15',
+      );
+      await tester.pump();
+      expect(find.textContaining('= 35 un. já na caixa'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('first_box_confirm_btn')));
+      await tester.pumpAndSettle();
+      expect(eggViewModel.carryOverUnits.value, 35);
+      expect(eggViewModel.currentBoxTargetCapacity.value, 15);
+      expect(find.text('/ 15'), findsOneWidget);
+
+      // 4. Clica em "Normal (50)" direto no card -> volta imediatamente para 1 / 50
+      await tester.tap(find.byKey(const ValueKey('card_reset_first_box_btn')));
+      await tester.pumpAndSettle();
+      expect(eggViewModel.carryOverUnits.value, 0);
+      expect(eggViewModel.currentBoxTargetCapacity.value, 50);
+      expect(find.text('/ 50'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('carry_over_first_box_strip')),
+        findsNothing,
+      );
 
       eggViewModel.dispose();
       freezerViewModel.dispose();

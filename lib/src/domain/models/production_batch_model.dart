@@ -5,6 +5,7 @@ final class ProductionBatchModel extends BaseModel {
   final ProductModel product;
   final int initialQuantity;
   final int actualQuantity;
+  final int carryOverUnits;
   final DateTime startedAt;
   final DateTime? finishedAt;
 
@@ -13,6 +14,7 @@ final class ProductionBatchModel extends BaseModel {
     required this.product,
     required this.initialQuantity,
     int? actualQuantity,
+    this.carryOverUnits = 0,
     DateTime? startedAt,
     this.finishedAt,
   }) : actualQuantity = actualQuantity ?? initialQuantity,
@@ -29,6 +31,7 @@ final class ProductionBatchModel extends BaseModel {
     ProductModel? product,
     int? initialQuantity,
     int? actualQuantity,
+    int? carryOverUnits,
     DateTime? startedAt,
     DateTime? finishedAt,
   }) {
@@ -37,6 +40,7 @@ final class ProductionBatchModel extends BaseModel {
       product: product ?? this.product,
       initialQuantity: initialQuantity ?? this.initialQuantity,
       actualQuantity: actualQuantity ?? this.actualQuantity,
+      carryOverUnits: carryOverUnits ?? this.carryOverUnits,
       startedAt: startedAt ?? this.startedAt,
       finishedAt: finishedAt ?? this.finishedAt,
     );

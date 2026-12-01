@@ -6,6 +6,7 @@ import 'package:gm_fabrica_monitoramento/src/core/themes/app_theme.dart';
 import 'package:gm_fabrica_monitoramento/src/core/widgets/status_badge.dart';
 import 'package:gm_fabrica_monitoramento/src/features/production/ui/view_models/egg_count_view_model.dart';
 import 'package:gm_fabrica_monitoramento/src/features/production/ui/views/egg_adjustment_view.dart';
+import 'package:gm_fabrica_monitoramento/src/features/production/ui/views/first_box_adjust_dialog.dart';
 import 'package:gm_fabrica_monitoramento/src/features/production/ui/views/product_selector_view.dart';
 import 'package:signals/signals_flutter.dart';
 
@@ -97,57 +98,38 @@ final class EggCountCard extends StatelessWidget {
                 ),
               ),
             ),
-            // Micro-state 2.5: Selo de confirmação do último ovo contado, Alerta de Pulso Rápido ou Indicador de 1ª Caixa Continuada
+            // Micro-state 2.5: Selo de confirmação do último ovo contado ou Alerta de Pulso Rápido
             SignalBuilder(
               builder: (context) {
                 final text = viewModel.lastHitConfirmationText.value;
-                final isCarryBox = viewModel.isCompletingCarryOverBox.value;
-                final carryUnits = viewModel.carryOverUnits.value;
-                final fullCap = viewModel.defaultBoxCapacity.value;
-                final remFirst = fullCap - carryUnits;
-
-                final effectiveText =
-                    text ??
-                    (isCarryBox && viewModel.hasActiveBatch.value
-                        ? '📦 COMPLETANDO CAIXA ANTERIOR (+$carryUnits un • Faltam $remFirst para fechar $fullCap)'
-                        : null);
-
-                if (effectiveText == null) {
-                  return SizedBox(height: useLargeMetrics ? 12 : 6);
+                if (text == null) {
+                  return SizedBox(height: useLargeMetrics ? 8 : 4);
                 }
                 final isRapidWarn = viewModel.isRapidPulseWarning.value;
-                final isCarryOnly = text == null && isCarryBox;
                 final isVibrant =
-                    viewModel.isRecentHitHighlight.value ||
-                    isRapidWarn ||
-                    isCarryOnly;
+                    viewModel.isRecentHitHighlight.value || isRapidWarn;
                 final fgColor = isRapidWarn
                     ? AppTheme.warningAmber
-                    : (isCarryOnly
-                          ? AppTheme.cocoaGold
-                          : (viewModel.isRecentHitHighlight.value
-                                ? AppTheme.successGreen
-                                : AppTheme.textSecondary));
+                    : (viewModel.isRecentHitHighlight.value
+                          ? AppTheme.successGreen
+                          : AppTheme.textSecondary);
                 final bgColor = isRapidWarn
                     ? AppTheme.warningAmber.withValues(alpha: 0.22)
-                    : (isCarryOnly
-                          ? AppTheme.cocoaGold.withValues(alpha: 0.18)
-                          : (viewModel.isRecentHitHighlight.value
-                                ? AppTheme.successGreen.withValues(alpha: 0.20)
-                                : colorScheme.surfaceContainerHighest
-                                      .withValues(alpha: 0.65)));
+                    : (viewModel.isRecentHitHighlight.value
+                          ? AppTheme.successGreen.withValues(alpha: 0.20)
+                          : colorScheme.surfaceContainerHighest.withValues(
+                              alpha: 0.65,
+                            ));
                 final borderColor = isRapidWarn
                     ? AppTheme.warningAmber.withValues(alpha: 0.75)
-                    : (isCarryOnly
-                          ? AppTheme.cocoaGold.withValues(alpha: 0.65)
-                          : (viewModel.isRecentHitHighlight.value
-                                ? AppTheme.successGreen.withValues(alpha: 0.65)
-                                : colorScheme.outlineVariant));
+                    : (viewModel.isRecentHitHighlight.value
+                          ? AppTheme.successGreen.withValues(alpha: 0.65)
+                          : colorScheme.outlineVariant);
 
                 return Padding(
                   padding: EdgeInsets.only(
-                    top: useLargeMetrics ? 8 : 4,
-                    bottom: useLargeMetrics ? 12 : 6,
+                    top: useLargeMetrics ? 6 : 3,
+                    bottom: useLargeMetrics ? 6 : 3,
                   ),
                   child: Center(
                     child: FittedBox(
@@ -158,7 +140,7 @@ final class EggCountCard extends StatelessWidget {
                         curve: AppMotion.easeOut,
                         padding: EdgeInsets.symmetric(
                           horizontal: useLargeMetrics ? 14 : 10,
-                          vertical: useLargeMetrics ? 7 : 4,
+                          vertical: useLargeMetrics ? 6 : 4,
                         ),
                         decoration: BoxDecoration(
                           color: bgColor,
@@ -174,17 +156,15 @@ final class EggCountCard extends StatelessWidget {
                             Icon(
                               isRapidWarn
                                   ? Icons.bolt_rounded
-                                  : (isCarryOnly
-                                        ? Icons.inventory_2_rounded
-                                        : (viewModel.isRecentHitHighlight.value
-                                              ? Icons.check_circle_rounded
-                                              : Icons.history_rounded)),
+                                  : (viewModel.isRecentHitHighlight.value
+                                        ? Icons.check_circle_rounded
+                                        : Icons.history_rounded),
                               size: useLargeMetrics ? 16 : 13,
                               color: fgColor,
                             ),
                             SizedBox(width: useLargeMetrics ? 7 : 5),
                             Text(
-                              effectiveText,
+                              text,
                               style: theme.textTheme.labelSmall?.copyWith(
                                 fontSize: useLargeMetrics ? 13.5 : 11,
                                 fontWeight: isVibrant
@@ -198,6 +178,144 @@ final class EggCountCard extends StatelessWidget {
                               ),
                             ),
                           ],
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+            // Micro-state 2.6: Faixa interativa da 1ª Caixa Continuada (permanece visível até fechar a 1ª caixa)
+            SignalBuilder(
+              builder: (context) {
+                final isCarryBox =
+                    viewModel.hasActiveBatch.value &&
+                    viewModel.isCompletingCarryOverBox.value;
+                if (!isCarryBox) {
+                  return const SizedBox.shrink();
+                }
+
+                final carryUnits = viewModel.carryOverUnits.value;
+                final fullCap = viewModel.defaultBoxCapacity.value > 0
+                    ? viewModel.defaultBoxCapacity.value
+                    : 50;
+                final remFirst = viewModel.firstBoxTargetCapacity.value;
+
+                return Padding(
+                  padding: EdgeInsets.only(
+                    top: useLargeMetrics ? 4 : 2,
+                    bottom: useLargeMetrics ? 8 : 4,
+                  ),
+                  child: Center(
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Card.outlined(
+                        key: const ValueKey('carry_over_first_box_strip'),
+                        margin: EdgeInsets.zero,
+                        color: AppTheme.cocoaGold.withValues(alpha: 0.14),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: AppSpacing.borderRadiusSm,
+                          side: BorderSide(
+                            color: AppTheme.cocoaGold.withValues(alpha: 0.70),
+                            width: 1.2,
+                          ),
+                        ),
+                        child: Padding(
+                          padding: EdgeInsets.symmetric(
+                            horizontal: useLargeMetrics ? 10 : 8,
+                            vertical: useLargeMetrics ? 5 : 3,
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.inventory_2_rounded,
+                                size: useLargeMetrics ? 16 : 13,
+                                color: AppTheme.cocoaGold,
+                              ),
+                              SizedBox(width: useLargeMetrics ? 6 : 4),
+                              Text(
+                                '1ª caixa: +$carryUnits ant. (faltam $remFirst)',
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  fontSize: useLargeMetrics ? 13 : 10.5,
+                                  fontWeight: FontWeight.w900,
+                                  color: AppTheme.cocoaGold,
+                                  fontFeatures: const [
+                                    FontFeature.tabularFigures(),
+                                  ],
+                                ),
+                              ),
+                              SizedBox(width: useLargeMetrics ? 8 : 6),
+                              FilledButton.tonalIcon(
+                                key: const ValueKey(
+                                  'card_adjust_first_box_btn',
+                                ),
+                                style: FilledButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                  tapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                  minimumSize: Size(
+                                    0,
+                                    useLargeMetrics ? 32 : 26,
+                                  ),
+                                  padding: EdgeInsets.symmetric(
+                                    horizontal: useLargeMetrics ? 10 : 8,
+                                    vertical: 2,
+                                  ),
+                                  backgroundColor:
+                                      colorScheme.surfaceContainerHighest,
+                                  foregroundColor: colorScheme.onSurface,
+                                ),
+                                onPressed: () => FirstBoxAdjustDialog.show(
+                                  context,
+                                  viewModel,
+                                ),
+                                icon: Icon(
+                                  Icons.tune_rounded,
+                                  size: useLargeMetrics ? 15 : 13,
+                                ),
+                                label: Text(
+                                  'Ajustar',
+                                  style: TextStyle(
+                                    fontSize: useLargeMetrics ? 12 : 10.5,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                              ),
+                              SizedBox(width: useLargeMetrics ? 6 : 4),
+                              OutlinedButton(
+                                key: const ValueKey('card_reset_first_box_btn'),
+                                style: OutlinedButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                  tapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                  minimumSize: Size(
+                                    0,
+                                    useLargeMetrics ? 32 : 26,
+                                  ),
+                                  padding: EdgeInsets.symmetric(
+                                    horizontal: useLargeMetrics ? 10 : 8,
+                                    vertical: 2,
+                                  ),
+                                  side: BorderSide(
+                                    color: colorScheme.outlineVariant,
+                                  ),
+                                ),
+                                onPressed: viewModel.resetFirstBoxToNormal,
+                                child: Text(
+                                  'Normal ($fullCap)',
+                                  style: TextStyle(
+                                    fontSize: useLargeMetrics ? 12 : 10.5,
+                                    fontWeight: FontWeight.w800,
+                                    color: colorScheme.onSurfaceVariant,
+                                    fontFeatures: const [
+                                      FontFeature.tabularFigures(),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ),

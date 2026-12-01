@@ -7,6 +7,7 @@ import 'package:gm_fabrica_monitoramento/src/core/widgets/kiosk_subpage_header.d
 import 'package:gm_fabrica_monitoramento/src/core/widgets/status_badge.dart';
 import 'package:gm_fabrica_monitoramento/src/data/local/enum/adjustment_reason_enum.dart';
 import 'package:gm_fabrica_monitoramento/src/features/production/ui/view_models/egg_count_view_model.dart';
+import 'package:gm_fabrica_monitoramento/src/features/production/ui/views/first_box_adjust_dialog.dart';
 import 'package:signals/signals_flutter.dart';
 
 /// Tela completa para Ajuste de Contagem, Registro de Quebras e Correção Manual.
@@ -121,7 +122,8 @@ class _EggAdjustmentViewState extends State<EggAdjustmentView> {
                       SignalBuilder(
                         builder: (context) {
                           final box = widget.viewModel.currentBoxCount.value;
-                          final cap = widget.viewModel.defaultBoxCapacity.value;
+                          final cap =
+                              widget.viewModel.currentBoxTargetCapacity.value;
                           return Text(
                             'Caixa Atual: $box / $cap',
                             style: theme.textTheme.labelMedium?.copyWith(
@@ -362,6 +364,144 @@ class _EggAdjustmentViewState extends State<EggAdjustmentView> {
                     },
                   ),
               ],
+            ),
+            SizedBox(height: isTablet ? AppSpacing.md : AppSpacing.sm),
+            const Divider(height: 1),
+            SizedBox(height: isTablet ? AppSpacing.sm : AppSpacing.xs),
+            SignalBuilder(
+              builder: (context) {
+                final fullCap = widget.viewModel.defaultBoxCapacity.value > 0
+                    ? widget.viewModel.defaultBoxCapacity.value
+                    : 50;
+                final carry = widget.viewModel.carryOverUnits.value;
+                final hasCarry = widget.viewModel.hasCarryOver.value;
+                final firstTarget =
+                    widget.viewModel.firstBoxTargetCapacity.value;
+                final stillInFirst =
+                    widget.viewModel.isCompletingCarryOverBox.value;
+
+                return Card.outlined(
+                  key: const ValueKey('adjustment_first_box_section'),
+                  margin: EdgeInsets.zero,
+                  color: hasCarry
+                      ? AppTheme.cocoaGold.withValues(alpha: 0.12)
+                      : colorScheme.surfaceContainerHighest,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: AppSpacing.borderRadiusSm,
+                    side: BorderSide(
+                      color: hasCarry
+                          ? AppTheme.cocoaGold.withValues(alpha: 0.65)
+                          : colorScheme.outlineVariant,
+                    ),
+                  ),
+                  child: Padding(
+                    padding: EdgeInsets.all(
+                      isTablet ? AppSpacing.sm : AppSpacing.xs,
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(
+                              Icons.inventory_2_rounded,
+                              size: isTablet ? 18 : 15,
+                              color: hasCarry
+                                  ? AppTheme.cocoaGold
+                                  : colorScheme.primary,
+                            ),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Text(
+                                'SOBRA NA 1ª CAIXA DO LOTE',
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  fontSize: isTablet ? 12.5 : 10.5,
+                                  fontWeight: FontWeight.w900,
+                                  letterSpacing: 0.4,
+                                  color: hasCarry
+                                      ? AppTheme.cocoaGold
+                                      : colorScheme.onSurface,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          hasCarry
+                              ? (stillInFirst
+                                    ? '1ª caixa fecha em 0 / $firstTarget (+$carry un. já na caixa anterior)'
+                                    : '1ª caixa fechou em 0 / $firstTarget (+$carry un. anteriores) • Alterar recalcula as caixas do lote')
+                              : 'Padrão: 0 / $fullCap (sem sobra da produção anterior)',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            fontSize: isTablet ? 12.5 : 11,
+                            fontWeight: FontWeight.w700,
+                            color: colorScheme.onSurfaceVariant,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                        SizedBox(height: isTablet ? AppSpacing.xs : 6),
+                        Wrap(
+                          spacing: AppSpacing.xs,
+                          runSpacing: 6,
+                          children: [
+                            FilledButton.tonalIcon(
+                              key: const ValueKey(
+                                'adjustment_view_edit_first_box_btn',
+                              ),
+                              style: FilledButton.styleFrom(
+                                visualDensity: isTablet
+                                    ? VisualDensity.standard
+                                    : VisualDensity.compact,
+                              ),
+                              onPressed: () => FirstBoxAdjustDialog.show(
+                                context,
+                                widget.viewModel,
+                              ),
+                              icon: const Icon(Icons.tune_rounded, size: 16),
+                              label: Text(
+                                hasCarry
+                                    ? 'Ajustar 1ª Caixa (0 / $firstTarget)'
+                                    : 'Informar Sobra na 1ª Caixa',
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w800,
+                                  fontFeatures: [FontFeature.tabularFigures()],
+                                ),
+                              ),
+                            ),
+                            if (hasCarry)
+                              OutlinedButton.icon(
+                                key: const ValueKey(
+                                  'adjustment_view_reset_first_box_btn',
+                                ),
+                                style: OutlinedButton.styleFrom(
+                                  visualDensity: isTablet
+                                      ? VisualDensity.standard
+                                      : VisualDensity.compact,
+                                ),
+                                onPressed:
+                                    widget.viewModel.resetFirstBoxToNormal,
+                                icon: const Icon(
+                                  Icons.restart_alt_rounded,
+                                  size: 16,
+                                ),
+                                label: Text(
+                                  'Voltar p/ Normal (0 / $fullCap)',
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w800,
+                                    fontFeatures: [
+                                      FontFeature.tabularFigures(),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              },
             ),
           ],
         ),

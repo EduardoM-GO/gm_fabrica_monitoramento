@@ -8,6 +8,7 @@ class ProductionBatchesTable extends BaseTable {
 
   IntColumn get initialHardwareCount => integer()();
   IntColumn get finalHardwareCount => integer().nullable()();
+  IntColumn get carryOverUnits => integer().withDefault(const Constant(0))();
 
   DateTimeColumn get startedAt => dateTime().withDefault(currentDateAndTime)();
   DateTimeColumn get finishedAt => dateTime().nullable()();

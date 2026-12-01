@@ -40,7 +40,7 @@ class AppDatabase extends _$AppDatabase {
   AppDatabase.forTesting(super.e);
 
   @override
-  int get schemaVersion => 3;
+  int get schemaVersion => 4;
 
   @override
   MigrationStrategy get migration {
@@ -76,6 +76,12 @@ class AppDatabase extends _$AppDatabase {
           );
           // ignore: experimental_member_use
           await m.alterTable(TableMigration(freezerEventsTable));
+        }
+        if (from < 4) {
+          await m.addColumn(
+            productionBatchesTable,
+            productionBatchesTable.carryOverUnits,
+          );
         }
       },
       beforeOpen: (details) async {

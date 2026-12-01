@@ -39,7 +39,10 @@ final class EggCountViewModel {
   // --- Signals de Contagem do Lote & Caixa ---
   late final Signal<int> batchManualAdditions;
   late final Signal<int> batchNetAdjustment;
+  late final Signal<int> activeBatchNetCount;
   late final Signal<int> carryOverUnits;
+  late final Computed<bool> hasCarryOver;
+  late final Computed<int> firstBoxTargetCapacity;
   late final Computed<int> batchGrossCount;
   late final Computed<int> batchEffectiveCount;
   late final Computed<bool> isCompletingCarryOverBox;
@@ -83,6 +86,7 @@ final class EggCountViewModel {
   StreamSubscription? _productsErrorSub;
   StreamSubscription? _roomSub;
   StreamSubscription? _carryOverSub;
+  StreamSubscription? _activeBatchNetSub;
   Timer? _hitAnimationTimer;
   Timer? _rapidPulseClearTimer;
   Timer? _speedTickerTimer;
@@ -150,29 +154,43 @@ final class EggCountViewModel {
       _celebratedGoalKeys.add(_currentGoalCelebrationKey());
     }
 
-    // Contagem bruta e contagem efetiva líquida (baseada no Líquido do Dia dividido pelo lote)
+    // Contagem bruta e contagem efetiva líquida do lote ativo
     batchManualAdditions = signal<int>(0);
     batchNetAdjustment = signal<int>(0);
+    activeBatchNetCount = signal<int>(_repository.currentActiveBatchNetCount);
     carryOverUnits = signal<int>(_repository.currentActiveCarryOverUnits);
+    hasCarryOver = computed<bool>(() {
+      final cap = defaultBoxCapacity.value;
+      final carry = carryOverUnits.value;
+      return cap > 0 && carry > 0 && carry < cap;
+    });
+    firstBoxTargetCapacity = computed<int>(() {
+      final cap = defaultBoxCapacity.value > 0 ? defaultBoxCapacity.value : 50;
+      final carry = carryOverUnits.value;
+      if (carry > 0 && carry < cap) {
+        return cap - carry;
+      }
+      return cap;
+    });
     batchGrossCount = computed<int>(
       () =>
           (activeBatch.value?.producedQuantity ?? 0) +
           batchManualAdditions.value,
     );
-    batchEffectiveCount = computed<int>(() => dailyNetCount.value);
+    batchEffectiveCount = computed<int>(() => activeBatchNetCount.value);
 
     // Indica se ainda estamos completando a 1ª caixa que veio aberta do lote anterior
-    // (ex: tinha 23 na caixa anterior -> faltam 27 -> enquanto dailyNetCount < 27, mostra 0 / 27 .. 26 / 27)
+    // (ex: tinha 32 na caixa anterior -> faltam 18 -> enquanto activeBatchNetCount < 18, mostra 0 / 18 .. 17 / 18)
     isCompletingCarryOverBox = computed<bool>(() {
       final capacity = defaultBoxCapacity.value;
       final carry = carryOverUnits.value;
       if (capacity <= 0 || carry <= 0 || carry >= capacity) return false;
       final remainingForFirstBox = capacity - carry;
-      return dailyNetCount.value < remainingForFirstBox;
+      return activeBatchNetCount.value < remainingForFirstBox;
     });
 
     // Capacidade alvo exibida na caixa atual:
-    // - Na 1ª caixa continuada: (capacidade - carryOver), ex: 50 - 23 = 27 (exibe "0 / 27")
+    // - Na 1ª caixa continuada: (capacidade - carryOver), ex: 50 - 32 = 18 (exibe "0 / 18")
     // - Nas demais caixas (ou sem sobra): capacidade normal (exibe "0 / 50")
     currentBoxTargetCapacity = computed<int>(() {
       final capacity = defaultBoxCapacity.value;
@@ -183,13 +201,13 @@ final class EggCountViewModel {
       return capacity;
     });
 
-    // Ovos colocados hoje na caixa atual:
-    // - Enquanto completa a 1ª caixa continuada (dailyNet < 27): mostra de 0 até 26 (sobre "/ 27")
-    // - Após fechar a 1ª caixa (dailyNet >= 27): mostra (dailyNet + 23) % 50 (0 até 49 sobre "/ 50")
+    // Ovos colocados no lote atual na caixa em aberto:
+    // - Enquanto completa a 1ª caixa continuada (batchNet < 18): mostra de 0 até 17 (sobre "/ 18")
+    // - Após fechar a 1ª caixa (batchNet >= 18): mostra (batchNet + 32) % 50 (0 até 49 sobre "/ 50")
     currentBoxCount = computed<int>(() {
       final capacity = defaultBoxCapacity.value;
       if (capacity <= 0) return 0;
-      final net = dailyNetCount.value;
+      final net = activeBatchNetCount.value;
       if (isCompletingCarryOverBox.value) {
         return net;
       }
@@ -204,12 +222,12 @@ final class EggCountViewModel {
       return (currentBoxCount.value / targetCap).clamp(0.0, 1.0);
     });
 
-    // Caixas fechadas = inteiro da divisão de (Líquido do Dia + Sobra da Caixa Anterior) pela capacidade
+    // Caixas fechadas deste lote = inteiro da divisão de (Líquido do Lote + Sobra da Caixa Anterior) pela capacidade
     batchCompletedBoxes = computed<int>(() {
       final capacity = defaultBoxCapacity.value;
       if (capacity <= 0) return 0;
       final carry = carryOverUnits.value.clamp(0, capacity - 1);
-      return (dailyNetCount.value + carry) ~/ capacity;
+      return (activeBatchNetCount.value + carry) ~/ capacity;
     });
     _lastCompletedBoxes = batchCompletedBoxes.value;
 
@@ -394,6 +412,10 @@ final class EggCountViewModel {
     _carryOverSub = _repository.activeCarryOverUnitsStream.listen((carry) {
       carryOverUnits.value = carry;
     });
+
+    _activeBatchNetSub = _repository.activeBatchNetCountStream.listen((net) {
+      activeBatchNetCount.value = net;
+    });
   }
 
   void _updateDailyAccounting(DailyProductionAccountingModel accounting) {
@@ -441,7 +463,7 @@ final class EggCountViewModel {
     final safeDelta = max(1, delta);
     final cap = defaultBoxCapacity.value > 0 ? defaultBoxCapacity.value : 50;
     final carry = carryOverUnits.value.clamp(0, cap - 1);
-    final afterNet = dailyNetCount.value;
+    final afterNet = activeBatchNetCount.value;
     final beforeNet = max(0, afterNet - safeDelta);
     final beforeBox = (carry > 0 && beforeNet < (cap - carry))
         ? beforeNet
@@ -562,10 +584,11 @@ final class EggCountViewModel {
   }
 
   /// Inicia ou troca a produção do dia a partir de uma Ordem de Produção (OP) do ERP,
-  /// definindo seu produto e quantidade planejada (`plannedQty`) como Meta do Dia.
+  /// definindo seu produto, quantidade planejada (`plannedQty`) como Meta do Dia e aplicando
+  /// automaticamente a sobra da caixa anterior do produto quando `carryOverUnits == null`.
   Future<Result<ProductionBatchModel>> startFromProductionOrder(
     ProductionOrderModel order, {
-    int carryOverUnits = 0,
+    int? carryOverUnits,
   }) async {
     final result = await _repository.startBatchFromProductionOrder(
       order: order,
@@ -575,33 +598,42 @@ final class EggCountViewModel {
       final cap = order.product.defaultBoxCapacity > 0
           ? order.product.defaultBoxCapacity
           : 50;
-      batchManualAdditions.value = 0;
-      batchNetAdjustment.value = 0;
-      this.carryOverUnits.value = carryOverUnits.clamp(0, cap - 1);
-      defaultBoxCapacity.value = order.product.defaultBoxCapacity;
+      final resolvedCarry = _repository.currentActiveCarryOverUnits.clamp(
+        0,
+        cap - 1,
+      );
+      batch(() {
+        batchManualAdditions.value = 0;
+        batchNetAdjustment.value = 0;
+        activeBatchNetCount.value = _repository.currentActiveBatchNetCount;
+        this.carryOverUnits.value = resolvedCarry;
+        defaultBoxCapacity.value = order.product.defaultBoxCapacity;
+      });
       _lastCompletedBoxes = batchCompletedBoxes.value;
       _clearVisualHitConfirmation();
     }
     return result;
   }
 
-  /// Consulta quantos ovos sobraram na última caixa aberta do lote anterior
+  /// Consulta quantos ovos sobraram na última caixa aberta do lote anterior do mesmo produto
   Future<Result<({int carryOverUnits, String? sourceProductName})>>
   getLastOpenBoxRemainder({
     String? productId,
     int? targetBoxCapacity,
+    String? excludeOrderId,
   }) {
     return _repository.getLastOpenBoxRemainder(
       productId: productId,
       targetBoxCapacity: targetBoxCapacity,
+      excludeOrderId: excludeOrderId,
     );
   }
 
-  /// Inicia um novo lote de produção com o produto selecionado
-  /// [carryOverUnits]: ovos que já estavam na última caixa aberta da produção anterior (ex: 23)
+  /// Inicia um novo lote de produção com o produto selecionado.
+  /// Quando [carryOverUnits] é `null` (padrão), aplica automaticamente a sobra da última caixa aberta do produto.
   Future<Result<ProductionBatchModel>> startBatch(
     ProductModel product, {
-    int carryOverUnits = 0,
+    int? carryOverUnits,
   }) async {
     final result = await _repository.startProductionBatch(
       product: product,
@@ -611,10 +643,17 @@ final class EggCountViewModel {
       final cap = product.defaultBoxCapacity > 0
           ? product.defaultBoxCapacity
           : 50;
-      batchManualAdditions.value = 0;
-      batchNetAdjustment.value = 0;
-      this.carryOverUnits.value = carryOverUnits.clamp(0, cap - 1);
-      defaultBoxCapacity.value = product.defaultBoxCapacity;
+      final resolvedCarry = _repository.currentActiveCarryOverUnits.clamp(
+        0,
+        cap - 1,
+      );
+      batch(() {
+        batchManualAdditions.value = 0;
+        batchNetAdjustment.value = 0;
+        activeBatchNetCount.value = _repository.currentActiveBatchNetCount;
+        this.carryOverUnits.value = resolvedCarry;
+        defaultBoxCapacity.value = product.defaultBoxCapacity;
+      });
       _lastCompletedBoxes = batchCompletedBoxes.value;
       _clearVisualHitConfirmation();
     }
@@ -622,10 +661,10 @@ final class EggCountViewModel {
   }
 
   /// Troca o produto ativo do dia (fecha o lote anterior com a contagem atual e abre
-  /// o novo produto imediatamente, mantendo a produção aberta até o final do dia)
+  /// o novo produto imediatamente, aplicando automaticamente a sobra anterior do novo produto)
   Future<Result<ProductionBatchModel>> switchProduct(
     ProductModel newProduct, {
-    int carryOverUnits = 0,
+    int? carryOverUnits,
   }) async {
     final result = await _repository.switchActiveBatchProduct(
       newProduct: newProduct,
@@ -635,14 +674,52 @@ final class EggCountViewModel {
       final cap = newProduct.defaultBoxCapacity > 0
           ? newProduct.defaultBoxCapacity
           : 50;
-      batchManualAdditions.value = 0;
-      batchNetAdjustment.value = 0;
-      this.carryOverUnits.value = carryOverUnits.clamp(0, cap - 1);
-      defaultBoxCapacity.value = newProduct.defaultBoxCapacity;
+      final resolvedCarry = _repository.currentActiveCarryOverUnits.clamp(
+        0,
+        cap - 1,
+      );
+      batch(() {
+        batchManualAdditions.value = 0;
+        batchNetAdjustment.value = 0;
+        activeBatchNetCount.value = _repository.currentActiveBatchNetCount;
+        this.carryOverUnits.value = resolvedCarry;
+        defaultBoxCapacity.value = newProduct.defaultBoxCapacity;
+      });
       _lastCompletedBoxes = batchCompletedBoxes.value;
       _clearVisualHitConfirmation();
     }
     return result;
+  }
+
+  /// Ajusta a sobra da 1ª caixa (`carryOverUnits`) do lote ativo em tempo real e persiste no SQLite
+  Future<Result<Unit>> updateCarryOverUnits(int newCarryOverUnits) async {
+    final cap = defaultBoxCapacity.value > 0 ? defaultBoxCapacity.value : 50;
+    final safeCarry = newCarryOverUnits.clamp(0, cap > 1 ? cap - 1 : 0);
+    final res = await _repository.updateActiveBatchCarryOver(safeCarry);
+    if (res.isOk) {
+      carryOverUnits.value = safeCarry;
+      _updateDailyAccounting(_repository.currentDailyAccounting);
+      _lastCompletedBoxes = batchCompletedBoxes.value;
+    }
+    return res;
+  }
+
+  /// Define diretamente quantos ovos faltam para fechar a 1ª caixa (ex: 18 -> salva sobra = 50 - 18 = 32; 50 -> volta ao normal)
+  Future<Result<Unit>> setFirstBoxTargetEggs(int targetEggsForFirstBox) {
+    final cap = defaultBoxCapacity.value > 0 ? defaultBoxCapacity.value : 50;
+    if (targetEggsForFirstBox >= cap) {
+      return updateCarryOverUnits(0);
+    }
+    final safeRemaining = targetEggsForFirstBox.clamp(
+      1,
+      cap > 1 ? cap - 1 : 1,
+    );
+    return updateCarryOverUnits(cap - safeRemaining);
+  }
+
+  /// Remove a sobra da 1ª caixa do lote ativo, voltando a caixa para a capacidade padrão (ex: 0 / 50)
+  Future<Result<Unit>> resetFirstBoxToNormal() {
+    return updateCarryOverUnits(0);
   }
 
   /// Finaliza o lote ativo atual
@@ -651,9 +728,12 @@ final class EggCountViewModel {
     if (current == null) return const Result.ok(unit);
     final res = await _repository.closeActiveBatch(batch: current);
     if (res.isOk) {
-      batchManualAdditions.value = 0;
-      batchNetAdjustment.value = 0;
-      carryOverUnits.value = 0;
+      batch(() {
+        batchManualAdditions.value = 0;
+        batchNetAdjustment.value = 0;
+        activeBatchNetCount.value = 0;
+        carryOverUnits.value = 0;
+      });
       _clearVisualHitConfirmation();
     }
     return res;
@@ -684,13 +764,21 @@ final class EggCountViewModel {
 
     if (reason.isAddition) {
       final prevNet = dailyNetCount.value;
+      final prevBatchBoxes = batchCompletedBoxes.value;
       batchManualAdditions.value += absQty;
       batchNetAdjustment.value += absQty;
-      final newNet = (dailyNetCount.value + absQty).clamp(0, 99999999);
+      final newDailyNet = (dailyNetCount.value + absQty).clamp(0, 99999999);
+      final newBatchNet = (activeBatchNetCount.value + absQty).clamp(
+        0,
+        99999999,
+      );
       batch(() {
         dailyGrossCount.value += absQty;
-        dailyNetCount.value = newNet;
-        dailyCompletedBoxes.value = (newNet + carry) ~/ boxCap;
+        dailyNetCount.value = newDailyNet;
+        activeBatchNetCount.value = newBatchNet;
+        dailyCompletedBoxes.value =
+            max(0, dailyCompletedBoxes.value - prevBatchBoxes) +
+            ((newBatchNet + carry) ~/ boxCap);
       });
       _audioService?.playEggHit();
       _recordVisualHitConfirmation(
@@ -698,17 +786,25 @@ final class EggCountViewModel {
         now: DateTime.now(),
         isManualAdjustment: true,
       );
-      _checkGoalCelebration(previousNet: prevNet, currentNet: newNet);
+      _checkGoalCelebration(previousNet: prevNet, currentNet: newDailyNet);
     } else {
+      final prevBatchBoxes = batchCompletedBoxes.value;
       batchNetAdjustment.value = max(
         -rawProduced,
         batchNetAdjustment.value - absQty,
       );
-      final newNet = (dailyNetCount.value - absQty).clamp(0, 99999999);
+      final newDailyNet = (dailyNetCount.value - absQty).clamp(0, 99999999);
+      final newBatchNet = (activeBatchNetCount.value - absQty).clamp(
+        0,
+        99999999,
+      );
       batch(() {
         dailyDiscardsCount.value += absQty;
-        dailyNetCount.value = newNet;
-        dailyCompletedBoxes.value = (newNet + carry) ~/ boxCap;
+        dailyNetCount.value = newDailyNet;
+        activeBatchNetCount.value = newBatchNet;
+        dailyCompletedBoxes.value =
+            max(0, dailyCompletedBoxes.value - prevBatchBoxes) +
+            ((newBatchNet + carry) ~/ boxCap);
       });
       _audioService?.playEggUndo();
     }
@@ -720,6 +816,7 @@ final class EggCountViewModel {
       reason: reason,
       observation: observation,
     );
+    activeBatchNetCount.value = _repository.currentActiveBatchNetCount;
     _updateDailyAccounting(_repository.currentDailyAccounting);
     return res;
   }
@@ -743,6 +840,7 @@ final class EggCountViewModel {
     _productsErrorSub?.cancel();
     _roomSub?.cancel();
     _carryOverSub?.cancel();
+    _activeBatchNetSub?.cancel();
     _hitAnimationTimer?.cancel();
     _rapidPulseClearTimer?.cancel();
     _speedTickerTimer?.cancel();

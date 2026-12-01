@@ -44,12 +44,17 @@ final class ProductionRepository {
   int? _lastHardwareCount;
   int? _lastBootId;
   int _uncountedDiscardOffset = 0;
+  int _activeBatchNetCount = 0;
+  int _activeBatchUncountedDiscardOffset = 0;
+  int _closedBatchesCompletedBoxesToday = 0;
+  bool _isDisposed = false;
 
   /// Mapa de sobra da caixa anterior (`carryOverUnits`) vinculada a cada `batchId` iniciado hoje.
   /// Permite que a 1ª caixa de um lote feche com apenas `(boxCap - carryOverUnits)` ovos sem inflar o Total do Dia.
   final Map<String, int> _carryOverByBatchId = {};
 
   final _carryOverUnitsController = StreamController<int>.broadcast();
+  final _activeBatchNetCountController = StreamController<int>.broadcast();
   final _activeOrderController =
       StreamController<ProductionOrderModel?>.broadcast();
   final _targetEggsController = StreamController<int>.broadcast();
@@ -106,6 +111,8 @@ final class ProductionRepository {
   Stream<RoomRawData?> get roomStream => _roomController.stream;
   Stream<int> get activeCarryOverUnitsStream =>
       _carryOverUnitsController.stream;
+  Stream<int> get activeBatchNetCountStream =>
+      _activeBatchNetCountController.stream;
   Stream<ProductionOrderModel?> get activeProductionOrderStream =>
       _activeOrderController.stream;
   Stream<int> get activeTargetEggsStream => _targetEggsController.stream;
@@ -118,8 +125,10 @@ final class ProductionRepository {
   int get currentActiveTargetEggs => _activeTargetEggs;
   List<ProductionOrderModel> get currentAvailableProductionOrders =>
       _availableProductionOrders;
-  int get currentActiveCarryOverUnits =>
-      _activeBatch != null ? (_carryOverByBatchId[_activeBatch!.id] ?? 0) : 0;
+  int get currentActiveCarryOverUnits => _activeBatch != null
+      ? (_carryOverByBatchId[_activeBatch!.id] ?? _activeBatch!.carryOverUnits)
+      : 0;
+  int get currentActiveBatchNetCount => _activeBatchNetCount;
   DailyProductionAccountingModel get currentDailyAccounting =>
       _currentAccounting;
   List<ProductModel> get currentProducts => _availableProducts;
@@ -128,8 +137,10 @@ final class ProductionRepository {
   RoomRawData? get currentRoom => _currentRoom;
 
   Future<void> _init() async {
+    if (_isDisposed) return;
     // 1. Carrega produtos já sincronizados no SQLite local (zero mocks)
     final localProductsResult = await _dao.getActiveProducts();
+    if (_isDisposed) return;
     if (localProductsResult.isOk) {
       _availableProducts = localProductsResult.valueOrThrow;
       if (!_productsController.isClosed) {
@@ -139,28 +150,55 @@ final class ProductionRepository {
 
     // 2. Verifica e encerra qualquer lote deixado aberto em dias anteriores
     await checkAndCloseExpiredBatches();
+    if (_isDisposed) return;
     await _restoreManualClosedFlag();
+    if (_isDisposed) return;
 
     // 3. Carrega lote ativo atual (se houver para o dia de hoje)
     final activeResult = await _dao.getActiveBatch();
+    if (_isDisposed) return;
     if (activeResult.isOk) {
       final restored = activeResult.valueOrThrow;
       if (restored != null) {
-        await _restoreCarryOverForBatch(restored.id);
+        if (restored.carryOverUnits > 0) {
+          _carryOverByBatchId[restored.id] = restored.carryOverUnits;
+        } else {
+          await _restoreCarryOverForBatch(restored.id);
+          final legacyCarry = _carryOverByBatchId[restored.id] ?? 0;
+          if (legacyCarry > 0) {
+            await _dao.updateBatchCarryOver(
+              batchId: restored.id,
+              carryOverUnits: legacyCarry,
+            );
+          }
+        }
         await _restoreOrderMetadataForBatch(restored.id);
+        final resolvedCarry =
+            _carryOverByBatchId[restored.id] ?? restored.carryOverUnits;
         // Caso já tenha chegado algum frame de telemetria do ESP32 durante o _init(),
         // reconcilia a diferença entre o hardware e a última quantidade persistida
         if (_lastHardwareCount != null &&
             _lastHardwareCount! > restored.actualQuantity) {
-          _activeBatch = restored.copyWith(actualQuantity: _lastHardwareCount!);
+          _activeBatch = restored.copyWith(
+            actualQuantity: _lastHardwareCount!,
+            carryOverUnits: resolvedCarry,
+          );
           await _dao.updateBatchProgress(
             batchId: restored.id,
             actualHardwareCount: _lastHardwareCount!,
           );
         } else {
-          _activeBatch = restored;
+          _activeBatch = restored.copyWith(carryOverUnits: resolvedCarry);
           _lastHardwareCount ??= _activeBatch!.actualQuantity;
         }
+        final adjSummary =
+            (await _dao.getBatchAdjustmentsSummary(restored.id)).valueOrNull;
+        final netDelta = adjSummary?.netDelta ?? 0;
+        _activeBatchNetCount =
+            (_activeBatch!.producedQuantity +
+                    netDelta +
+                    _activeBatchUncountedDiscardOffset)
+                .clamp(0, 99999999);
         if (!_conveyorWithoutBatchController.isClosed) {
           _conveyorWithoutBatchController.add(false);
         }
@@ -168,12 +206,17 @@ final class ProductionRepository {
         _activeBatch = null;
         _activeProductionOrder = null;
         _activeTargetEggs = 0;
+        _activeBatchNetCount = 0;
+        _activeBatchUncountedDiscardOffset = 0;
       }
       if (!_activeBatchController.isClosed) {
         _activeBatchController.add(_activeBatch);
       }
       if (!_carryOverUnitsController.isClosed) {
         _carryOverUnitsController.add(currentActiveCarryOverUnits);
+      }
+      if (!_activeBatchNetCountController.isClosed) {
+        _activeBatchNetCountController.add(_activeBatchNetCount);
       }
       if (!_activeOrderController.isClosed) {
         _activeOrderController.add(_activeProductionOrder);
@@ -184,7 +227,9 @@ final class ProductionRepository {
     }
 
     // 4. Emite a contabilidade inicial do dia
+    if (_isDisposed) return;
     await refreshDailyAccounting();
+    if (_isDisposed) return;
 
     // 5. Agenda timer para a virada da meia-noite (00:00:00)
     _scheduleMidnightTimer();
@@ -220,9 +265,17 @@ final class ProductionRepository {
         _activeBatch = null;
         _activeProductionOrder = null;
         _activeTargetEggs = 0;
+        _activeBatchNetCount = 0;
+        _activeBatchUncountedDiscardOffset = 0;
       }
       if (!_activeBatchController.isClosed) {
         _activeBatchController.add(_activeBatch);
+      }
+      if (!_carryOverUnitsController.isClosed) {
+        _carryOverUnitsController.add(currentActiveCarryOverUnits);
+      }
+      if (!_activeBatchNetCountController.isClosed) {
+        _activeBatchNetCountController.add(_activeBatchNetCount);
       }
       if (!_activeOrderController.isClosed) {
         _activeOrderController.add(_activeProductionOrder);
@@ -417,8 +470,26 @@ final class ProductionRepository {
     if (result.isOk && result.valueOrThrow > 0) {
       if (_activeBatch != null && !_isToday(_activeBatch!.startedAt)) {
         _activeBatch = null;
+        _activeProductionOrder = null;
+        _activeTargetEggs = 0;
+        _activeBatchNetCount = 0;
+        _activeBatchUncountedDiscardOffset = 0;
+        _uncountedDiscardOffset = 0;
+        _closedBatchesCompletedBoxesToday = 0;
         if (!_activeBatchController.isClosed) {
           _activeBatchController.add(null);
+        }
+        if (!_carryOverUnitsController.isClosed) {
+          _carryOverUnitsController.add(0);
+        }
+        if (!_activeBatchNetCountController.isClosed) {
+          _activeBatchNetCountController.add(0);
+        }
+        if (!_activeOrderController.isClosed) {
+          _activeOrderController.add(null);
+        }
+        if (!_targetEggsController.isClosed) {
+          _targetEggsController.add(0);
         }
       }
     }
@@ -530,6 +601,11 @@ final class ProductionRepository {
         _activeBatchController.add(_activeBatch);
       }
 
+      _activeBatchNetCount = (_activeBatchNetCount + delta).clamp(0, 99999999);
+      if (!_activeBatchNetCountController.isClosed) {
+        _activeBatchNetCountController.add(_activeBatchNetCount);
+      }
+
       final newDailyGross = _currentAccounting.grossCount + delta;
       final newDailyNet =
           (newDailyGross +
@@ -537,10 +613,11 @@ final class ProductionRepository {
                   _currentAccounting.discardsCount)
               .clamp(0, 99999999);
       final carryOver = currentActiveCarryOverUnits.clamp(0, boxCap - 1);
+      final activeBoxes = (_activeBatchNetCount + carryOver) ~/ boxCap;
       _currentAccounting = _currentAccounting.copyWith(
         grossCount: newDailyGross,
         netCount: newDailyNet,
-        completedBoxes: (newDailyNet + carryOver) ~/ boxCap,
+        completedBoxes: _closedBatchesCompletedBoxesToday + activeBoxes,
       );
       if (!_dailyAccountingController.isClosed) {
         _dailyAccountingController.add(_currentAccounting);
@@ -621,17 +698,60 @@ final class ProductionRepository {
     );
   }
 
-  /// Consulta quantos ovos sobraram na última caixa aberta do lote anterior
+  /// Consulta quantos ovos sobraram na última caixa aberta do lote anterior do mesmo produto,
+  /// usando OPs anteriores do Supabase como fallback apenas quando não houver lote local.
   Future<Result<({int carryOverUnits, String? sourceProductName})>>
   getLastOpenBoxRemainder({
     String? productId,
     int? targetBoxCapacity,
-  }) {
-    return _dao.getLastOpenBoxRemainder(
-      productId: productId,
-      targetBoxCapacity: targetBoxCapacity,
-    );
-  }
+    String? excludeOrderId,
+  }) => Result.catchInAsync(
+    fn: () async {
+      if (productId == null || productId.trim().isEmpty) {
+        return (carryOverUnits: 0, sourceProductName: null);
+      }
+
+      final localRes = await _dao.getLastOpenBoxRemainder(
+        productId: productId,
+        targetBoxCapacity: targetBoxCapacity,
+        legacyCarryOverByBatchId: _carryOverByBatchId,
+      );
+      if (localRes.isOk) {
+        final localVal = localRes.valueOrThrow;
+        if (localVal.hasLocalHistory) {
+          return (
+            carryOverUnits: localVal.carryOverUnits,
+            sourceProductName: localVal.sourceProductName,
+          );
+        }
+      }
+
+      // Fallback: se não há lote local concluído deste produto no Kiosk,
+      // consulta a última OP anterior com produção registrada no Supabase.
+      final remote = remoteDatasource;
+      if (remote != null) {
+        final prevOrder = await remote.fetchLatestPreviousOrderWithProduction(
+          productId: productId,
+          excludeOrderId: excludeOrderId,
+        );
+        if (prevOrder != null && prevOrder.actualQty > 0) {
+          final cap =
+              targetBoxCapacity ??
+              (prevOrder.product.defaultBoxCapacity > 0
+                  ? prevOrder.product.defaultBoxCapacity
+                  : 50);
+          final rem = cap > 0 ? (prevOrder.actualQty % cap) : 0;
+          return (
+            carryOverUnits: rem,
+            sourceProductName: prevOrder.product.name,
+          );
+        }
+      }
+
+      return (carryOverUnits: 0, sourceProductName: null);
+    },
+    tag: 'ProductionRepository.getLastOpenBoxRemainder',
+  );
 
   Future<void> _persistCarryOverForBatch(
     String batchId,
@@ -758,10 +878,11 @@ final class ProductionRepository {
   }
 
   /// Inicia ou troca a produção do dia a partir de uma Ordem de Produção (`ProductionOrderModel`),
-  /// herdando o produto e a quantidade planejada (`plannedQty`) como Meta do Dia.
+  /// herdando o produto, a quantidade planejada (`plannedQty`) como Meta do Dia e aplicando
+  /// automaticamente por padrão a sobra da caixa anterior do mesmo produto (quando `carryOverUnits == null`).
   Future<Result<ProductionBatchModel>> startBatchFromProductionOrder({
     required ProductionOrderModel order,
-    int carryOverUnits = 0,
+    int? carryOverUnits,
   }) => Result.catchInAsync(
     fn: () async {
       // Sincroniza o produto da OP no SQLite local para satisfazer a FK de production_batches
@@ -810,13 +931,13 @@ final class ProductionRepository {
   );
 
   /// Inicia um novo lote de produção para um produto real.
-  /// [carryOverUnits]: quantidade de ovos da caixa anterior que estava incompleta (ex: 23 un.).
+  /// [carryOverUnits]: quando `null` (padrão), detecta e aplica automaticamente a sobra da última caixa aberta do mesmo produto.
   /// [productionOrder]: OP opcional que originou o lote e define sua meta planejada.
   /// [targetEggs]: meta opcional de ovos para o dia (se 0 e houver OP do produto para hoje, herda da OP).
   /// Regra de negócio: proibido iniciar outro produto sem antes encerrar o lote atual.
   Future<Result<ProductionBatchModel>> startProductionBatch({
     required ProductModel product,
-    int carryOverUnits = 0,
+    int? carryOverUnits,
     ProductionOrderModel? productionOrder,
     int? targetEggs,
   }) => Result.catchInAsync(
@@ -833,19 +954,9 @@ final class ProductionRepository {
         );
       }
 
-      final result = await _dao.startBatch(
-        product: product,
-        currentHardwareCount: _lastHardwareCount,
-      );
-
-      if (result.isError) {
-        throw result.errorOrThrow;
-      }
-
       final boxCap = product.defaultBoxCapacity > 0
           ? product.defaultBoxCapacity
           : 50;
-      final safeCarryOver = carryOverUnits.clamp(0, boxCap - 1);
 
       // Se nenhuma OP foi passada explicitamente, verifica se há uma OP do dia para este mesmo produto
       final now = DateTime.now();
@@ -862,9 +973,32 @@ final class ProductionRepository {
           ? targetEggs
           : (resolvedOrder?.plannedQty ?? 0);
 
+      int resolvedCarry = carryOverUnits ?? 0;
+      if (carryOverUnits == null) {
+        final remRes = await getLastOpenBoxRemainder(
+          productId: product.id,
+          targetBoxCapacity: boxCap,
+          excludeOrderId: resolvedOrder?.id,
+        );
+        resolvedCarry = remRes.valueOrNull?.carryOverUnits ?? 0;
+      }
+      final safeCarryOver = resolvedCarry.clamp(0, boxCap > 1 ? boxCap - 1 : 0);
+
+      final result = await _dao.startBatch(
+        product: product,
+        currentHardwareCount: _lastHardwareCount,
+        carryOverUnits: safeCarryOver,
+      );
+
+      if (result.isError) {
+        throw result.errorOrThrow;
+      }
+
       _activeBatch = result.valueOrThrow;
       _activeProductionOrder = resolvedOrder;
       _activeTargetEggs = resolvedTarget;
+      _activeBatchNetCount = 0;
+      _activeBatchUncountedDiscardOffset = 0;
       _lastHardwareCount = _activeBatch!.actualQuantity;
       await _persistManualClosedFlag(false);
       await _persistCarryOverForBatch(_activeBatch!.id, safeCarryOver);
@@ -879,6 +1013,9 @@ final class ProductionRepository {
       }
       if (!_carryOverUnitsController.isClosed) {
         _carryOverUnitsController.add(safeCarryOver);
+      }
+      if (!_activeBatchNetCountController.isClosed) {
+        _activeBatchNetCountController.add(0);
       }
       if (!_activeOrderController.isClosed) {
         _activeOrderController.add(_activeProductionOrder);
@@ -906,11 +1043,11 @@ final class ProductionRepository {
   );
 
   /// Troca o produto ativo do dia: fecha o lote do produto anterior com a contagem até
-  /// o momento e abre imediatamente o novo lote com o produto selecionado, mantendo
-  /// a produção do dia contínua até 23:59:59.
+  /// o momento e abre imediatamente o novo lote com o produto selecionado (aplicando
+  /// automaticamente a sobra anterior do novo produto quando `carryOverUnits == null`).
   Future<Result<ProductionBatchModel>> switchActiveBatchProduct({
     required ProductModel newProduct,
-    int carryOverUnits = 0,
+    int? carryOverUnits,
     ProductionOrderModel? productionOrder,
     int? targetEggs,
   }) => Result.catchInAsync(
@@ -947,6 +1084,52 @@ final class ProductionRepository {
     tag: 'ProductionRepository.switchActiveBatchProduct',
   );
 
+  /// Ajusta em tempo real a sobra da 1ª caixa (`carryOverUnits`) do lote ativo (ou zera para voltar ao normal 0/capacidade),
+  /// persistindo no SQLite para manter o encadeamento exato dos próximos dias/operações.
+  Future<Result<Unit>> updateActiveBatchCarryOver(int carryOverUnits) =>
+      Result.catchInAsync(
+        fn: () async {
+          final current = _activeBatch;
+          if (current == null) {
+            throw BaseException(
+              error: 'Nenhum lote ativo para ajustar a primeira caixa.',
+              stackTrace: StackTrace.current,
+              tag: 'ProductionRepository.updateActiveBatchCarryOver',
+            );
+          }
+
+          final boxCap = current.product.defaultBoxCapacity > 0
+              ? current.product.defaultBoxCapacity
+              : 50;
+          final safeCarry = carryOverUnits.clamp(
+            0,
+            boxCap > 1 ? boxCap - 1 : 0,
+          );
+
+          final dbRes = await _dao.updateBatchCarryOver(
+            batchId: current.id,
+            carryOverUnits: safeCarry,
+          );
+          if (dbRes.isError) {
+            throw dbRes.errorOrThrow;
+          }
+
+          _activeBatch = current.copyWith(carryOverUnits: safeCarry);
+          await _persistCarryOverForBatch(current.id, safeCarry);
+
+          if (!_activeBatchController.isClosed) {
+            _activeBatchController.add(_activeBatch);
+          }
+          if (!_carryOverUnitsController.isClosed) {
+            _carryOverUnitsController.add(safeCarry);
+          }
+
+          await refreshDailyAccounting();
+          return unit;
+        },
+        tag: 'ProductionRepository.updateActiveBatchCarryOver',
+      );
+
   /// Fecha manualmente o lote ativo
   Future<Result<Unit>> closeActiveBatch({
     ProductionBatchModel? batch,
@@ -972,11 +1155,16 @@ final class ProductionRepository {
         _activeBatch = null;
         _activeProductionOrder = null;
         _activeTargetEggs = 0;
+        _activeBatchNetCount = 0;
+        _activeBatchUncountedDiscardOffset = 0;
         if (!_activeBatchController.isClosed) {
           _activeBatchController.add(null);
         }
         if (!_carryOverUnitsController.isClosed) {
           _carryOverUnitsController.add(0);
+        }
+        if (!_activeBatchNetCountController.isClosed) {
+          _activeBatchNetCountController.add(0);
         }
         if (!_activeOrderController.isClosed) {
           _activeOrderController.add(null);
@@ -1007,31 +1195,60 @@ final class ProductionRepository {
             ? (_activeBatch?.product.defaultBoxCapacity ?? 50)
             : 50;
     final carryOver = currentActiveCarryOverUnits.clamp(0, boxCap - 1);
+    final isForActiveBatch = _activeBatch?.id == batchId;
 
     if (deltaQty < 0) {
       final addedDiscards = deltaQty.abs();
       final excessOverNet = max(0, addedDiscards - _currentAccounting.netCount);
       _uncountedDiscardOffset += excessOverNet;
 
+      if (isForActiveBatch) {
+        final batchExcess = max(0, addedDiscards - _activeBatchNetCount);
+        _activeBatchUncountedDiscardOffset += batchExcess;
+        _activeBatchNetCount = (_activeBatchNetCount - addedDiscards).clamp(
+          0,
+          99999999,
+        );
+      }
+
       final updatedDiscards = _currentAccounting.discardsCount + addedDiscards;
       final updatedNet =
           (_currentAccounting.netCount - addedDiscards).clamp(0, 99999999);
+      final activeBoxes = isForActiveBatch
+          ? ((_activeBatchNetCount + carryOver) ~/ boxCap)
+          : 0;
       _currentAccounting = _currentAccounting.copyWith(
         discardsCount: updatedDiscards,
         netCount: updatedNet,
-        completedBoxes: (updatedNet + carryOver) ~/ boxCap,
+        completedBoxes: isForActiveBatch
+            ? (_closedBatchesCompletedBoxesToday + activeBoxes)
+            : _currentAccounting.completedBoxes,
       );
     } else if (deltaQty > 0) {
+      if (isForActiveBatch) {
+        _activeBatchNetCount = (_activeBatchNetCount + deltaQty).clamp(
+          0,
+          99999999,
+        );
+      }
       final updatedGross = _currentAccounting.grossCount + deltaQty;
       final updatedNet = (_currentAccounting.netCount + deltaQty).clamp(
         0,
         99999999,
       );
+      final activeBoxes = isForActiveBatch
+          ? ((_activeBatchNetCount + carryOver) ~/ boxCap)
+          : 0;
       _currentAccounting = _currentAccounting.copyWith(
         grossCount: updatedGross,
         netCount: updatedNet,
-        completedBoxes: (updatedNet + carryOver) ~/ boxCap,
+        completedBoxes: isForActiveBatch
+            ? (_closedBatchesCompletedBoxesToday + activeBoxes)
+            : _currentAccounting.completedBoxes,
       );
+    }
+    if (isForActiveBatch && !_activeBatchNetCountController.isClosed) {
+      _activeBatchNetCountController.add(_activeBatchNetCount);
     }
     if (!_dailyAccountingController.isClosed) {
       _dailyAccountingController.add(_currentAccounting);
@@ -1055,10 +1272,21 @@ final class ProductionRepository {
   Future<Result<DailyProductionAccountingModel>> refreshDailyAccounting({
     DateTime? date,
   }) async {
+    if (_isDisposed) {
+      return Result.ok(_currentAccounting);
+    }
+    final isTodayQuery = date == null || _isToday(date);
     final result = await _dao.getDailyAccounting(
       date: date,
       carryOverByBatchId: _carryOverByBatchId,
+      activeBatchId: isTodayQuery ? _activeBatch?.id : null,
+      activeBatchUncountedDiscardOffset: isTodayQuery
+          ? _activeBatchUncountedDiscardOffset
+          : 0,
     );
+    if (_isDisposed) {
+      return Result.ok(_currentAccounting);
+    }
     if (result.isOk) {
       var accounting = result.valueOrThrow;
       final boxCap =
@@ -1076,15 +1304,27 @@ final class ProductionRepository {
           (resolvedGross + _uncountedDiscardOffset - accounting.discardsCount)
               .clamp(0, 99999999);
 
+      int totalBoxes = accounting.completedBoxes;
+      if (_activeBatch != null && isTodayQuery) {
+        final activeLiveBoxes = (_activeBatchNetCount + carryOver) ~/ boxCap;
+        if (_hitBuffer.isEmpty) {
+          _closedBatchesCompletedBoxesToday = max(
+            0,
+            accounting.completedBoxes - activeLiveBoxes,
+          );
+        }
+        totalBoxes = max(
+          accounting.completedBoxes,
+          _closedBatchesCompletedBoxesToday + activeLiveBoxes,
+        );
+      } else if (isTodayQuery) {
+        _closedBatchesCompletedBoxesToday = accounting.completedBoxes;
+      }
+
       accounting = accounting.copyWith(
         grossCount: resolvedGross,
         netCount: resolvedNet,
-        completedBoxes: _activeBatch != null
-            ? max(
-                accounting.completedBoxes,
-                (resolvedNet + carryOver) ~/ boxCap,
-              )
-            : accounting.completedBoxes,
+        completedBoxes: totalBoxes,
       );
 
       _currentAccounting = accounting;
@@ -1103,6 +1343,7 @@ final class ProductionRepository {
   }
 
   void dispose() {
+    _isDisposed = true;
     _wsSubscription?.cancel();
     _midnightTimer?.cancel();
     _bufferFlushTimer?.cancel();
@@ -1117,6 +1358,7 @@ final class ProductionRepository {
     _productsErrorController.close();
     _roomController.close();
     _carryOverUnitsController.close();
+    _activeBatchNetCountController.close();
     _activeOrderController.close();
     _targetEggsController.close();
     _availableOrdersController.close();

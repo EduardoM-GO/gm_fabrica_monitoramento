@@ -16,6 +16,10 @@ abstract interface class CatalogRemoteDatasource {
 
   Future<List<ProductModel>> fetchActiveProducts();
   Future<List<ProductionOrderModel>> fetchActiveProductionOrders();
+  Future<ProductionOrderModel?> fetchLatestPreviousOrderWithProduction({
+    required String productId,
+    String? excludeOrderId,
+  });
   Future<void> updateProductionOrderProgress({
     required String orderId,
     required int actualQty,
@@ -110,6 +114,44 @@ final class SupabaseCatalogDatasource implements CatalogRemoteDatasource {
     } catch (e) {
       debugPrint('Aviso ao buscar production_orders no Supabase: $e');
       return const [];
+    }
+  }
+
+  @override
+  Future<ProductionOrderModel?> fetchLatestPreviousOrderWithProduction({
+    required String productId,
+    String? excludeOrderId,
+  }) async {
+    final client = _client;
+    if (client == null || productId.trim().isEmpty) return null;
+
+    try {
+      final rows = await client
+          .from('production_orders')
+          .select('*, recipes(id, name, version, products(*))')
+          .gt('actual_qty', 0)
+          .order('completed_at', ascending: false)
+          .order('started_at', ascending: false)
+          .order('created_at', ascending: false)
+          .limit(30);
+
+      for (final row in rows as List) {
+        final parsed = ProductionOrderModel.tryFromSupabaseMap(
+          Map<String, dynamic>.from(row as Map),
+        );
+        if (parsed == null) continue;
+        if (parsed.product.id != productId) continue;
+        if (excludeOrderId != null && parsed.id == excludeOrderId) continue;
+        if (parsed.actualQty > 0) {
+          return parsed;
+        }
+      }
+      return null;
+    } catch (e) {
+      debugPrint(
+        'Aviso ao buscar OP anterior para fallback de sobra no Supabase: $e',
+      );
+      return null;
     }
   }
 
