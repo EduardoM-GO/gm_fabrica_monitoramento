@@ -118,14 +118,18 @@ void main() async {
   // para que o status ("CRISTALIZANDO", "LOTE PRONTO", etc.) e o tempo decorrido permaneçam ao reabrir o app
   await freezerRepo.ready;
 
-  // Inscreve no Supabase Realtime para atualizar produtos e freezers ao vivo
+  // Inscreve no Supabase Realtime para atualizar produtos, metas de campanha e freezers ao vivo
   if (isSupabaseReady) {
     catalogRemote.subscribeRealtime(
       onProductsChanged: () {
         productionRepo.refreshProductsFromSupabase();
+        productionRepo.refreshProductionTargetsFromSupabase();
       },
       onProductionOrdersChanged: () {
         productionRepo.refreshProductionOrdersFromSupabase();
+      },
+      onCampaignTargetsChanged: () {
+        productionRepo.refreshProductionTargetsFromSupabase();
       },
       onEquipmentsChanged: () {
         freezerRepo.refreshEquipmentsAndBindingsFromSupabase();
@@ -273,11 +277,17 @@ class _KioskAuthGateState extends State<_KioskAuthGate> {
 
     prodRepo.refreshProductsFromSupabase();
     prodRepo.refreshProductionOrdersFromSupabase();
+    prodRepo.refreshProductionTargetsFromSupabase();
     freezerRepo.refreshEquipmentsAndBindingsFromSupabase();
     remote.subscribeRealtime(
-      onProductsChanged: () => prodRepo.refreshProductsFromSupabase(),
+      onProductsChanged: () {
+        prodRepo.refreshProductsFromSupabase();
+        prodRepo.refreshProductionTargetsFromSupabase();
+      },
       onProductionOrdersChanged: () =>
           prodRepo.refreshProductionOrdersFromSupabase(),
+      onCampaignTargetsChanged: () =>
+          prodRepo.refreshProductionTargetsFromSupabase(),
       onEquipmentsChanged: () =>
           freezerRepo.refreshEquipmentsAndBindingsFromSupabase(),
       onBindingsChanged: () =>

@@ -18,6 +18,7 @@ import 'package:gm_fabrica_monitoramento/src/data/websocket/raw_data/enum/type_r
 import 'package:gm_fabrica_monitoramento/src/data/websocket/raw_data/hit_raw_data.dart';
 import 'package:gm_fabrica_monitoramento/src/data/websocket/websocket_service.dart';
 import 'package:gm_fabrica_monitoramento/src/domain/models/freezer_model.dart';
+import 'package:gm_fabrica_monitoramento/src/domain/models/kiosk_production_target_model.dart';
 import 'package:gm_fabrica_monitoramento/src/domain/models/product_model.dart';
 import 'package:gm_fabrica_monitoramento/src/domain/models/production_order_model.dart';
 import 'package:gm_fabrica_monitoramento/src/features/dashboard/ui/views/dashboard_view.dart';
@@ -71,15 +72,19 @@ final class FakeSupabaseCatalogDatasource implements CatalogRemoteDatasource {
   final List<ProductModel> remoteProducts;
   final List<ProductionOrderModel> remoteProductionOrders;
   final List<ProductionOrderModel> historicalProductionOrders;
+  final List<KioskProductionTargetModel> remoteCampaignTargets;
   final List<EquipmentModel> remoteEquipments;
   final List<FreezerSensorBindingModel> savedBindings;
-  final Map<String, ({int actualQty, int scrapQty})> updatedOrderProgress = {};
+  final Map<String, ({int actualQty, int scrapQty, bool markInProgress})>
+  updatedOrderProgress = {};
+  String? lastRequestedCampaignPlanId;
 
   FakeSupabaseCatalogDatasource({
     required this.remoteProducts,
     required this.remoteEquipments,
     this.remoteProductionOrders = const [],
     this.historicalProductionOrders = const [],
+    this.remoteCampaignTargets = const [],
     List<FreezerSensorBindingModel>? initialBindings,
   }) : savedBindings = List<FreezerSensorBindingModel>.from(
          initialBindings ?? const [],
@@ -97,6 +102,41 @@ final class FakeSupabaseCatalogDatasource implements CatalogRemoteDatasource {
   @override
   Future<List<ProductionOrderModel>> fetchActiveProductionOrders() async =>
       remoteProductionOrders;
+
+  @override
+  Future<List<KioskProductionTargetModel>> fetchKioskProductionTargets({
+    String? linkedCampaignPlanId,
+  }) async {
+    if (linkedCampaignPlanId != null && linkedCampaignPlanId.isNotEmpty) {
+      lastRequestedCampaignPlanId = linkedCampaignPlanId;
+      final matched = remoteCampaignTargets
+          .where((t) => t.campaignPlanId == linkedCampaignPlanId)
+          .toList();
+      if (matched.isNotEmpty) return matched;
+    }
+    return remoteCampaignTargets;
+  }
+
+  @override
+  Future<KioskProductionTargetModel?> fetchProductProductionTarget({
+    required String productId,
+    String? recipeId,
+    String? linkedCampaignPlanId,
+  }) async {
+    if (linkedCampaignPlanId != null && linkedCampaignPlanId.isNotEmpty) {
+      lastRequestedCampaignPlanId = linkedCampaignPlanId;
+    }
+    for (final t in remoteCampaignTargets) {
+      if (t.productId == productId &&
+          (recipeId == null || t.recipeId == recipeId) &&
+          (linkedCampaignPlanId == null ||
+              linkedCampaignPlanId.isEmpty ||
+              t.campaignPlanId == linkedCampaignPlanId)) {
+        return t;
+      }
+    }
+    return null;
+  }
 
   @override
   Future<ProductionOrderModel?> fetchLatestPreviousOrderWithProduction({
@@ -117,8 +157,13 @@ final class FakeSupabaseCatalogDatasource implements CatalogRemoteDatasource {
     required String orderId,
     required int actualQty,
     required int scrapQty,
+    bool markInProgress = false,
   }) async {
-    updatedOrderProgress[orderId] = (actualQty: actualQty, scrapQty: scrapQty);
+    updatedOrderProgress[orderId] = (
+      actualQty: actualQty,
+      scrapQty: scrapQty,
+      markInProgress: markInProgress,
+    );
   }
 
   @override
@@ -140,6 +185,7 @@ final class FakeSupabaseCatalogDatasource implements CatalogRemoteDatasource {
   void subscribeRealtime({
     VoidCallback? onProductsChanged,
     VoidCallback? onProductionOrdersChanged,
+    VoidCallback? onCampaignTargetsChanged,
     VoidCallback? onEquipmentsChanged,
     VoidCallback? onBindingsChanged,
   }) {}
@@ -761,13 +807,16 @@ void main() {
 
       await tester.pumpAndSettle();
 
-      // Verifica que o lote foi aberto automaticamente pela OP com meta de 4 ovos (0%)
+      // Verifica que o lote foi aberto automaticamente pela OP com meta do dia de 4 ovos (sem campanha vinculada -> barra de campanha não é exibida)
       expect(eggViewModel.hasActiveBatch.value, isTrue);
       expect(eggViewModel.dailyTargetEggs.value, 4);
-      expect(find.text('PROGRESSO DA META • 0%'), findsOneWidget);
-      expect(find.text('4 ovos'), findsOneWidget);
+      expect(eggViewModel.hasProductTotalTarget.value, isFalse);
+      expect(
+        find.byKey(const ValueKey('daily_goal_progress_bar_section')),
+        findsNothing,
+      );
 
-      // Envia 2 ovos (50% da meta)
+      // Envia 2 ovos (50% da meta do dia -> ainda não celebra)
       fakeWs.rawDataController.add(
         HitRawData(type: TypeRawDataEnum.hit, totalCount: 1),
       );
@@ -778,7 +827,6 @@ void main() {
       await tester.pump(const Duration(milliseconds: 300));
 
       expect(eggViewModel.dailyTargetPercent.value, 50);
-      expect(find.text('PROGRESSO DA META • 50%'), findsOneWidget);
       expect(eggViewModel.isCelebratingGoal.value, isFalse);
 
       // Envia o 3º e o 4º ovo (100% da meta -> dispara celebração!)
@@ -978,6 +1026,302 @@ void main() {
         find.byKey(const ValueKey('carry_over_first_box_strip')),
         findsNothing,
       );
+
+      eggViewModel.dispose();
+      freezerViewModel.dispose();
+      settingsViewModel.dispose();
+      freezerRepo.dispose();
+      productionRepo.dispose();
+      await fakeWs.dispose();
+      await db.close();
+    },
+  );
+
+  testWidgets(
+    'Campaign target displays remaining total & progress on main card, celebrates daily OP goal separately, shows progress in product list and opens Master-Detail view',
+    (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      final fakeWs = WidgetTestFakeWs();
+      final audioService = AudioService(isMuted: true);
+
+      final prodOvoLeite = ProductModel.fromSupabaseMap({
+        'id': '11111111-1111-4111-8111-111111111111',
+        'name': 'Ovo Ao Leite 250g',
+        'category': 'ovos',
+        'default_box_capacity': 50,
+        'is_active': true,
+      });
+
+      final prodOvoBranco = ProductModel.fromSupabaseMap({
+        'id': '33333333-3333-4333-8333-333333333333',
+        'name': 'Ovo Branco 250g',
+        'category': 'ovos',
+        'default_box_capacity': 50,
+        'is_active': true,
+      });
+
+      final todayOp = ProductionOrderModel(
+        id: 'op-camp-today-1',
+        recipeId: 'rec-ovo-leite',
+        recipeName: 'Ovo Ao Leite 250g (v1)',
+        product: prodOvoLeite,
+        plannedQty: 3, // Meta do dia = 3 ovos (para testar o Parabéns da meta do dia)
+        status: 'em_processo',
+        plannedStartDate: DateTime.now(),
+        finishedLotCode: 'GM-PASCOA-01',
+        campaignPlanId: 'plan-pascoa-2027',
+      );
+
+      final campaignRowLeite = KioskProductionTargetModel.fromSupabaseMap({
+        'recipe_id': 'rec-ovo-leite',
+        'recipe_version': 1,
+        'is_default_recipe': true,
+        'product_id': prodOvoLeite.id,
+        'product_name': prodOvoLeite.name,
+        'label_name': prodOvoLeite.name,
+        'unit_label': 'ovos',
+        'unit_weight_grams': 250,
+        'default_box_capacity': 50,
+        'target_source': 'campaign',
+        'has_target': true,
+        'has_campaign_target': true,
+        'has_open_today_order': true,
+        'campaign_plan_id': 'plan-pascoa-2027',
+        'campaign_name': 'Páscoa 2027',
+        'is_used_in_other_products': true,
+        'target_qty': 200,
+        'direct_qty': 150,
+        'dependency_qty': 50,
+        'completed_qty': 100, // 100 já concluídos em dias anteriores
+        'remaining_qty': 100, // Faltam 100 na campanha!
+        'progress_pct': 50,
+        'remaining_boxes_ceil': 2,
+        'remaining_full_boxes': 2,
+        'remaining_loose_units': 0,
+        'today_planned_qty': 3,
+        'today_completed_qty': 0,
+        'origins': [
+          {
+            'label': 'Demanda direta (Lojas Próprias)',
+            'quantity': 150,
+            'unit_label': 'ovos',
+            'is_sub_recipe_dependency': false,
+          },
+          {
+            'label': 'Para Cesta Ouro (50 un)',
+            'quantity': 50,
+            'unit_label': 'ovos',
+            'is_sub_recipe_dependency': true,
+            'parent_recipe_name': 'Cesta Ouro',
+          },
+        ],
+        'completed_orders': [
+          {
+            'id': 'op-old-1',
+            'finished_lot_code': 'GM-ANT-001',
+            'actual_qty': 100,
+            'scrap_qty': 2,
+            'completed_at': '2026-11-30T18:00:00Z',
+          },
+        ],
+        'today_orders': [
+          {
+            'id': 'op-camp-today-1',
+            'status': 'em_processo',
+            'planned_qty': 3,
+            'actual_qty': 0,
+            'scrap_qty': 0,
+            'finished_lot_code': 'GM-PASCOA-01',
+            'campaign_plan_id': 'plan-pascoa-2027',
+          },
+        ],
+      });
+
+      final campaignRowBranco = KioskProductionTargetModel.fromSupabaseMap({
+        'recipe_id': 'rec-ovo-branco',
+        'recipe_version': 1,
+        'is_default_recipe': true,
+        'product_id': prodOvoBranco.id,
+        'product_name': prodOvoBranco.name,
+        'label_name': prodOvoBranco.name,
+        'unit_label': 'ovos',
+        'unit_weight_grams': 250,
+        'default_box_capacity': 50,
+        'target_source': 'campaign',
+        'has_target': true,
+        'has_campaign_target': true,
+        'has_open_today_order': false,
+        'campaign_plan_id': 'plan-pascoa-2027',
+        'campaign_name': 'Páscoa 2027',
+        'is_used_in_other_products': false,
+        'target_qty': 80,
+        'direct_qty': 80,
+        'dependency_qty': 0,
+        'completed_qty': 20,
+        'remaining_qty': 60,
+        'progress_pct': 25,
+        'remaining_boxes_ceil': 2,
+        'remaining_full_boxes': 1,
+        'remaining_loose_units': 10,
+        'today_planned_qty': 0,
+        'today_completed_qty': 0,
+        'origins': [
+          {
+            'label': 'Demanda direta',
+            'quantity': 80,
+            'unit_label': 'ovos',
+            'is_sub_recipe_dependency': false,
+          },
+        ],
+        'completed_orders': const [],
+        'today_orders': const [],
+      });
+
+      final fakeSupabaseCatalog = FakeSupabaseCatalogDatasource(
+        remoteProducts: [prodOvoLeite, prodOvoBranco],
+        remoteEquipments: const [],
+        remoteProductionOrders: [todayOp],
+        remoteCampaignTargets: [campaignRowLeite, campaignRowBranco],
+      );
+
+      final settingsViewModel = SettingsViewModel(
+        wsService: fakeWs,
+        audioService: audioService,
+      );
+      final productionRepo = ProductionRepository(
+        db.productionDao,
+        fakeWs,
+        remoteDatasource: fakeSupabaseCatalog,
+      );
+      await productionRepo.ready;
+
+      final freezerRepo = FreezerRepository(
+        freezerDao: db.freezerDao,
+        wsService: fakeWs,
+        productionRepo: productionRepo,
+        engine: const FreezerAdaptiveEngine(),
+        remoteDatasource: fakeSupabaseCatalog,
+      );
+      await freezerRepo.ready;
+
+      final eggViewModel = EggCountViewModel(
+        productionRepo,
+        audioService: audioService,
+      );
+      final freezerViewModel = FreezerMonitoringViewModel(
+        freezerRepo,
+        audioService: audioService,
+      );
+
+      tester.view.physicalSize = const Size(2560, 1600);
+      tester.view.devicePixelRatio = 2.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            Provider<AppDatabase>.value(value: db),
+            Provider<CatalogRemoteDatasource>.value(value: fakeSupabaseCatalog),
+            Provider<WebsocketService>.value(value: fakeWs),
+            Provider<AudioService>.value(value: audioService),
+            Provider<ProductionRepository>.value(value: productionRepo),
+            Provider<FreezerRepository>.value(value: freezerRepo),
+            Provider<SettingsViewModel>.value(value: settingsViewModel),
+            Provider<EggCountViewModel>.value(value: eggViewModel),
+            Provider<FreezerMonitoringViewModel>.value(value: freezerViewModel),
+          ],
+          child: MaterialApp(
+            theme: AppTheme.darkTheme,
+            home: const DashboardView(),
+          ),
+        ),
+      );
+
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+
+      // 1. Card principal mostra o Total Faltando da Campanha vinculada à OP (100) e Feito / Total (100 / 200 ovos) em vez da meta do dia (3)
+      expect(
+        fakeSupabaseCatalog.lastRequestedCampaignPlanId,
+        'plan-pascoa-2027',
+      );
+      expect(find.text('TOTAL'), findsOneWidget);
+      expect(find.text('CAIXAS FECHADAS'), findsOneWidget);
+      expect(find.text('FALTA 100 • 50%'), findsOneWidget);
+      expect(find.text('100 / 200 ovos'), findsOneWidget);
+
+      // 2. Passam 3 ovos na esteira: abate em tempo real (Falta 97, Feito 103 / 200) E dispara o Parabéns da Meta do Dia (3)!
+      fakeWs.rawDataController.add(
+        HitRawData(type: TypeRawDataEnum.hit, totalCount: 1),
+      );
+      await tester.pump();
+      fakeWs.rawDataController.add(
+        HitRawData(type: TypeRawDataEnum.hit, totalCount: 2),
+      );
+      await tester.pump();
+      fakeWs.rawDataController.add(
+        HitRawData(type: TypeRawDataEnum.hit, totalCount: 3),
+      );
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(find.text('FALTA 97 • 52%'), findsOneWidget);
+      expect(find.text('103 / 200 ovos'), findsOneWidget);
+      expect(eggViewModel.isCelebratingGoal.value, isTrue);
+      expect(find.text('PARABÉNS, EQUIPE!'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('dismiss_goal_celebration_btn')));
+      await tester.pump(const Duration(milliseconds: 400));
+
+      // 3. Toca na barra de progresso da campanha -> abre a Tela de Detalhamento Master-Detail
+      await tester.tap(
+        find.byKey(const ValueKey('daily_goal_progress_bar_section')),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(
+        find.byKey(const ValueKey('product_production_detail_view')),
+        findsOneWidget,
+      );
+      expect(find.text('FALTA NA CAMPANHA'), findsOneWidget);
+      expect(find.text('Para Cesta Ouro (50 un)'), findsOneWidget);
+
+      // Troca para a aba 'OPs de Hoje & Lotes' no painel direito
+      await tester.tap(find.textContaining('OPs de Hoje & Lotes'));
+      await tester.pumpAndSettle();
+      expect(find.text('Lote GM-ANT-001'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      // Volta para o Dashboard
+      await tester.tap(find.text('Voltar'));
+      await tester.pumpAndSettle();
+
+      // 4. Abre a listagem de produtos ('TROCAR / LOTE'): OVOS selecionado por padrão, chip CAMPANHA presente, cards mostram Feito / Falta
+      await tester.tap(find.byKey(const ValueKey('manage_active_batch_btn')));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(const ValueKey('filter_chip_ovos')), findsOneWidget);
+      expect(find.byKey(const ValueKey('filter_chip_campanha')), findsOneWidget);
+      expect(find.text('Falta: 97 (2 cx)'), findsOneWidget);
+      expect(find.text('Feito: 103 / 200'), findsOneWidget);
+      expect(find.text('Falta: 60 (2 cx)'), findsOneWidget);
+      expect(find.text('Feito: 20 / 80'), findsOneWidget);
+
+      // 5. Abre os Detalhes do Ovo Branco direto pelo botão 'Detalhes' do card na listagem
+      await tester.tap(
+        find.byKey(ValueKey('product_detail_btn_${prodOvoBranco.id}')),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text('1 cx fechadas + 10 ovos'), findsOneWidget);
+
+      await tester.tap(find.text('Voltar'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Voltar'));
+      await tester.pumpAndSettle();
+
+      await tester.pump(const Duration(seconds: 3));
 
       eggViewModel.dispose();
       freezerViewModel.dispose();

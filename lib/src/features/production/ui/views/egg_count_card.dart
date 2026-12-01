@@ -7,6 +7,7 @@ import 'package:gm_fabrica_monitoramento/src/core/widgets/status_badge.dart';
 import 'package:gm_fabrica_monitoramento/src/features/production/ui/view_models/egg_count_view_model.dart';
 import 'package:gm_fabrica_monitoramento/src/features/production/ui/views/egg_adjustment_view.dart';
 import 'package:gm_fabrica_monitoramento/src/features/production/ui/views/first_box_adjust_dialog.dart';
+import 'package:gm_fabrica_monitoramento/src/features/production/ui/views/product_production_detail_view.dart';
 import 'package:gm_fabrica_monitoramento/src/features/production/ui/views/product_selector_view.dart';
 import 'package:signals/signals_flutter.dart';
 
@@ -413,14 +414,14 @@ final class EggCountCard extends StatelessWidget {
                   Expanded(
                     child: Row(
                       children: [
-                        // Micro-state: Nome do Produto
+                        // Micro-state: Nome do Produto (toque abre detalhamento quando há lote ativo)
                         Flexible(
                           child: SignalBuilder(
                             builder: (context) {
                               final prodName = viewModel.productName.value
                                   .toUpperCase();
                               final active = viewModel.hasActiveBatch.value;
-                              return Text(
+                              final titleText = Text(
                                 prodName,
                                 style: theme.textTheme.titleMedium?.copyWith(
                                   fontFamily: AppTheme.fontHeading,
@@ -436,6 +437,15 @@ final class EggCountCard extends StatelessWidget {
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                               );
+                              if (!active) return titleText;
+                              return InkWell(
+                                key: const ValueKey(
+                                  'open_active_product_detail_title_btn',
+                                ),
+                                borderRadius: AppSpacing.borderRadiusXs,
+                                onTap: () => _openActiveProductDetail(context),
+                                child: titleText,
+                              );
                             },
                           ),
                         ),
@@ -445,7 +455,8 @@ final class EggCountCard extends StatelessWidget {
                           builder: (context) {
                             final active = viewModel.hasActiveBatch.value;
                             final goalReached =
-                                viewModel.isDailyTargetReached.value;
+                                viewModel.isDailyTargetReached.value ||
+                                viewModel.isProductTotalTargetReached.value;
                             if (active && goalReached) {
                               return InkWell(
                                 key: const ValueKey('goal_reached_badge_btn'),
@@ -595,16 +606,23 @@ final class EggCountCard extends StatelessWidget {
                 ),
               ),
 
-              // --- Micro-state: Progresso Percentual da Meta do Dia (Ordem de Produção) ---
+              // --- Micro-state: Progresso Total do Produto (Falta para finalizar, % e Feito / Total) ---
               SignalBuilder(
                 builder: (context) {
-                  final hasTarget = viewModel.hasDailyTarget.value;
+                  final hasTarget = viewModel.hasProductTotalTarget.value;
                   if (!hasTarget) return const SizedBox.shrink();
 
-                  final targetEggs = viewModel.dailyTargetEggs.value;
-                  final percent = viewModel.dailyTargetPercent.value;
-                  final progress = viewModel.dailyTargetProgress.value;
-                  final isReached = viewModel.isDailyTargetReached.value;
+                  final totalQty = viewModel.productTotalTargetQty.value;
+                  final completedQty =
+                      viewModel.productTotalCompletedQty.value;
+                  final remainingQty =
+                      viewModel.productTotalRemainingQty.value;
+                  final percent = viewModel.productTotalPercent.value;
+                  final progress = viewModel.productTotalProgress.value;
+                  final isReached =
+                      viewModel.isProductTotalTargetReached.value;
+                  final unitLabel =
+                      viewModel.activeProductTarget.value?.unitLabel ?? 'ovos';
                   final barColor = isReached
                       ? AppTheme.cocoaGold
                       : AppTheme.successGreen;
@@ -614,9 +632,7 @@ final class EggCountCard extends StatelessWidget {
                     child: InkWell(
                       key: const ValueKey('daily_goal_progress_bar_section'),
                       borderRadius: AppSpacing.borderRadiusMd,
-                      onTap: isReached
-                          ? viewModel.triggerGoalCelebration
-                          : null,
+                      onTap: () => _openActiveProductDetail(context),
                       child: Container(
                         padding: EdgeInsets.symmetric(
                           horizontal: useLargeMetrics
@@ -645,50 +661,69 @@ final class EggCountCard extends StatelessWidget {
                             Row(
                               mainAxisAlignment: MainAxisAlignment.spaceBetween,
                               children: [
+                                Flexible(
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        isReached
+                                            ? Icons.emoji_events_rounded
+                                            : Icons.flag_rounded,
+                                        size: useLargeMetrics ? 16 : 13,
+                                        color: barColor,
+                                      ),
+                                      const SizedBox(width: 5),
+                                      Flexible(
+                                        child: Text(
+                                          isReached
+                                              ? 'CAMPANHA CONCLUÍDA • $percent%'
+                                              : 'FALTA $remainingQty • $percent%',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: theme.textTheme.labelSmall
+                                              ?.copyWith(
+                                                fontWeight: FontWeight.w900,
+                                                fontSize: useLargeMetrics
+                                                    ? 12.5
+                                                    : 10.5,
+                                                color: isReached
+                                                    ? AppTheme.cocoaGold
+                                                    : colorScheme.onSurface,
+                                                letterSpacing: 0.4,
+                                                fontFeatures: const [
+                                                  FontFeature.tabularFigures(),
+                                                ],
+                                              ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
                                 Row(
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
-                                    Icon(
-                                      isReached
-                                          ? Icons.emoji_events_rounded
-                                          : Icons.flag_rounded,
-                                      size: useLargeMetrics ? 16 : 13,
-                                      color: barColor,
-                                    ),
-                                    const SizedBox(width: 5),
                                     Text(
-                                      isReached
-                                          ? 'META BATIDA • $percent%'
-                                          : 'PROGRESSO DA META • $percent%',
+                                      '$completedQty / $totalQty $unitLabel',
                                       style: theme.textTheme.labelSmall
                                           ?.copyWith(
                                             fontWeight: FontWeight.w900,
-                                            fontSize: useLargeMetrics
-                                                ? 12.5
-                                                : 10.5,
+                                            fontSize: useLargeMetrics ? 13 : 11,
                                             color: isReached
                                                 ? AppTheme.cocoaGold
-                                                : colorScheme.onSurface,
-                                            letterSpacing: 0.4,
+                                                : AppTheme.textSecondary,
                                             fontFeatures: const [
                                               FontFeature.tabularFigures(),
                                             ],
                                           ),
                                     ),
+                                    const SizedBox(width: 2),
+                                    Icon(
+                                      Icons.chevron_right_rounded,
+                                      size: useLargeMetrics ? 16 : 14,
+                                      color: AppTheme.textSecondary,
+                                    ),
                                   ],
-                                ),
-                                Text(
-                                  '$targetEggs ovos',
-                                  style: theme.textTheme.labelSmall?.copyWith(
-                                    fontWeight: FontWeight.w900,
-                                    fontSize: useLargeMetrics ? 13 : 11,
-                                    color: isReached
-                                        ? AppTheme.cocoaGold
-                                        : AppTheme.textSecondary,
-                                    fontFeatures: const [
-                                      FontFeature.tabularFigures(),
-                                    ],
-                                  ),
                                 ),
                               ],
                             ),
@@ -821,6 +856,19 @@ final class EggCountCard extends StatelessWidget {
           },
         );
       },
+    );
+  }
+
+  void _openActiveProductDetail(BuildContext context) {
+    final activeProduct = viewModel.activeBatch.value?.product;
+    if (activeProduct == null) return;
+    Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => ProductProductionDetailView(
+          viewModel: viewModel,
+          product: activeProduct,
+        ),
+      ),
     );
   }
 

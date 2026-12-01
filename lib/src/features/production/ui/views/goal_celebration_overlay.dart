@@ -89,10 +89,18 @@ class _ActiveGoalCelebrationModalState extends State<_ActiveGoalCelebrationModal
 
     return SignalBuilder(
       builder: (context) {
-        final target = widget.viewModel.dailyTargetEggs.value;
-        final produced = widget.viewModel.dailyNetCount.value;
+        final isCampaignMode =
+            widget.viewModel.isCelebratingCampaignTotal.value;
+        final target = isCampaignMode
+            ? widget.viewModel.productTotalTargetQty.value
+            : widget.viewModel.dailyTargetEggs.value;
+        final produced = isCampaignMode
+            ? widget.viewModel.productTotalCompletedQty.value
+            : widget.viewModel.activeProductTodayNetCount.value;
         final boxes = widget.viewModel.dailyCompletedBoxes.value;
         final prodName = widget.viewModel.productName.value;
+        final campaignName =
+            widget.viewModel.activeProductTarget.value?.campaignName;
         final lotCode =
             widget.viewModel.activeProductionOrder.value?.finishedLotCode;
 
@@ -194,7 +202,9 @@ class _ActiveGoalCelebrationModalState extends State<_ActiveGoalCelebrationModal
                                       ),
                                     ),
                                     child: Text(
-                                      '100% DA META CONCLUÍDA!',
+                                      isCampaignMode
+                                          ? '100% DA CAMPANHA CONCLUÍDA!'
+                                          : '100% DA META CONCLUÍDA!',
                                       style: theme.textTheme.labelMedium
                                           ?.copyWith(
                                             color: AppTheme.successGreen,
@@ -221,7 +231,9 @@ class _ActiveGoalCelebrationModalState extends State<_ActiveGoalCelebrationModal
                                   ),
                                   const SizedBox(height: 6),
                                   Text(
-                                    'Vocês bateram a meta de produção de hoje com excelência!',
+                                    isCampaignMode
+                                        ? 'Vocês finalizaram toda a meta deste produto${campaignName != null && campaignName.isNotEmpty ? ' na campanha $campaignName' : ''}!'
+                                        : 'Vocês bateram a meta de produção de hoje com excelência!',
                                     textAlign: TextAlign.center,
                                     style: theme.textTheme.bodyMedium?.copyWith(
                                       color: colorScheme.onSurfaceVariant,

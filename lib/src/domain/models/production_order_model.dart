@@ -18,6 +18,7 @@ final class ProductionOrderModel extends BaseModel {
   final DateTime? completedAt;
   final String? finishedLotCode;
   final String? notes;
+  final String? campaignPlanId;
 
   ProductionOrderModel({
     super.id,
@@ -34,6 +35,7 @@ final class ProductionOrderModel extends BaseModel {
     this.completedAt,
     this.finishedLotCode,
     this.notes,
+    this.campaignPlanId,
   });
 
   bool get isInProgress => status == 'em_processo';
@@ -106,6 +108,9 @@ final class ProductionOrderModel extends BaseModel {
       completedAt: _parseDate(map['completed_at']),
       finishedLotCode: (map['finished_lot_code'] as String?)?.trim(),
       notes: (map['notes'] as String?)?.trim(),
+      campaignPlanId: (map['campaign_plan_id'] as String?)?.trim().isNotEmpty == true
+          ? (map['campaign_plan_id'] as String).trim()
+          : null,
     );
   }
 
@@ -124,6 +129,7 @@ final class ProductionOrderModel extends BaseModel {
     DateTime? completedAt,
     String? finishedLotCode,
     String? notes,
+    String? campaignPlanId,
   }) {
     return ProductionOrderModel(
       id: id ?? this.id,
@@ -140,6 +146,7 @@ final class ProductionOrderModel extends BaseModel {
       completedAt: completedAt ?? this.completedAt,
       finishedLotCode: finishedLotCode ?? this.finishedLotCode,
       notes: notes ?? this.notes,
+      campaignPlanId: campaignPlanId ?? this.campaignPlanId,
     );
   }
 }

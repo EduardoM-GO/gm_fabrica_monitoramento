@@ -10,6 +10,7 @@ import 'package:gm_fabrica_monitoramento/src/data/websocket/raw_data/room_raw_da
 import 'package:gm_fabrica_monitoramento/src/data/websocket/raw_data/telemetry_raw_data.dart';
 import 'package:gm_fabrica_monitoramento/src/data/websocket/websocket_service.dart';
 import 'package:gm_fabrica_monitoramento/src/domain/models/daily_production_accounting_model.dart';
+import 'package:gm_fabrica_monitoramento/src/domain/models/kiosk_production_target_model.dart';
 import 'package:gm_fabrica_monitoramento/src/domain/models/product_model.dart';
 import 'package:gm_fabrica_monitoramento/src/domain/models/production_batch_model.dart';
 import 'package:gm_fabrica_monitoramento/src/domain/models/production_order_model.dart';
@@ -31,6 +32,8 @@ final class ProductionRepository {
   ProductionOrderModel? _activeProductionOrder;
   int _activeTargetEggs = 0;
   List<ProductionOrderModel> _availableProductionOrders = const [];
+  Map<String, KioskProductionTargetModel> _rawTargetsByProductId = const {};
+  Map<String, KioskProductionTargetModel> _liveTargetsByProductId = const {};
   bool _manualClosedToday = false;
   DailyProductionAccountingModel _currentAccounting =
       DailyProductionAccountingModel.zero(DateTime.now());
@@ -47,6 +50,8 @@ final class ProductionRepository {
   int _activeBatchNetCount = 0;
   int _activeBatchUncountedDiscardOffset = 0;
   int _closedBatchesCompletedBoxesToday = 0;
+  final Map<String, int> _closedBatchesNetTodayByProduct = {};
+  final Map<String, int> _closedBatchesBoxesTodayByProduct = {};
   bool _isDisposed = false;
 
   /// Mapa de sobra da caixa anterior (`carryOverUnits`) vinculada a cada `batchId` iniciado hoje.
@@ -60,6 +65,8 @@ final class ProductionRepository {
   final _targetEggsController = StreamController<int>.broadcast();
   final _availableOrdersController =
       StreamController<List<ProductionOrderModel>>.broadcast();
+  final _productionTargetsController =
+      StreamController<Map<String, KioskProductionTargetModel>>.broadcast();
 
   // Streams reativos para a UI (latência zero - Hot Path)
   final _activeBatchController =
@@ -118,6 +125,8 @@ final class ProductionRepository {
   Stream<int> get activeTargetEggsStream => _targetEggsController.stream;
   Stream<List<ProductionOrderModel>> get availableProductionOrdersStream =>
       _availableOrdersController.stream;
+  Stream<Map<String, KioskProductionTargetModel>>
+  get productionTargetsByProductStream => _productionTargetsController.stream;
 
   ProductionBatchModel? get currentActiveBatch => _activeBatch;
   ProductionOrderModel? get currentActiveProductionOrder =>
@@ -125,6 +134,8 @@ final class ProductionRepository {
   int get currentActiveTargetEggs => _activeTargetEggs;
   List<ProductionOrderModel> get currentAvailableProductionOrders =>
       _availableProductionOrders;
+  Map<String, KioskProductionTargetModel> get currentProductionTargetsByProduct =>
+      _liveTargetsByProductId;
   int get currentActiveCarryOverUnits => _activeBatch != null
       ? (_carryOverByBatchId[_activeBatch!.id] ?? _activeBatch!.carryOverUnits)
       : 0;
@@ -234,9 +245,10 @@ final class ProductionRepository {
     // 5. Agenda timer para a virada da meia-noite (00:00:00)
     _scheduleMidnightTimer();
 
-    // 6. Busca produtos e Ordens de Produção reais do Supabase em background (sem bloquear a inicialização)
+    // 6. Busca produtos, Ordens de Produção e Metas de Campanha do Supabase em background
     unawaited(refreshProductsFromSupabase());
     unawaited(refreshProductionOrdersFromSupabase());
+    unawaited(refreshProductionTargetsFromSupabase());
   }
 
   /// Sincroniza e garante que o lote ativo do dia continue aberto ao voltar para o app (onResume),
@@ -286,6 +298,171 @@ final class ProductionRepository {
     }
     await refreshDailyAccounting();
     unawaited(refreshProductionOrdersFromSupabase());
+    unawaited(refreshProductionTargetsFromSupabase());
+  }
+
+  String? _resolveLinkedCampaignPlanId({String? forProductId}) {
+    final activeOrderPlan = _activeProductionOrder?.campaignPlanId?.trim();
+    if (activeOrderPlan != null && activeOrderPlan.isNotEmpty) {
+      if (forProductId == null ||
+          _activeProductionOrder?.product.id == forProductId) {
+        return activeOrderPlan;
+      }
+    }
+
+    if (forProductId != null && forProductId.isNotEmpty) {
+      for (final o in _availableProductionOrders) {
+        if (o.product.id == forProductId) {
+          final p = o.campaignPlanId?.trim();
+          if (p != null && p.isNotEmpty) return p;
+        }
+      }
+    }
+
+    if (activeOrderPlan != null && activeOrderPlan.isNotEmpty) {
+      return activeOrderPlan;
+    }
+
+    for (final o in _availableProductionOrders) {
+      final p = o.campaignPlanId?.trim();
+      if (p != null && p.isNotEmpty) return p;
+    }
+
+    return null;
+  }
+
+  /// Sincroniza as metas consolidadas da Campanha vinculada à operação (`campaign_plan_id`)
+  /// ou em produção (`v_kiosk_campaign_production`) no Supabase, reconciliando em 0ms.
+  Future<Result<Map<String, KioskProductionTargetModel>>>
+  refreshProductionTargetsFromSupabase({String? linkedCampaignPlanId}) =>
+      Result.catchInAsync(
+        fn: () async {
+          final remote = remoteDatasource;
+          if (remote == null) {
+            _recomputeAndEmitLiveTargets();
+            return _liveTargetsByProductId;
+          }
+
+          final resolvedPlanId =
+              (linkedCampaignPlanId != null &&
+                  linkedCampaignPlanId.trim().isNotEmpty)
+              ? linkedCampaignPlanId.trim()
+              : _resolveLinkedCampaignPlanId();
+
+          final rows = await remote.fetchKioskProductionTargets(
+            linkedCampaignPlanId: resolvedPlanId,
+          );
+          final nextRaw = <String, KioskProductionTargetModel>{};
+          final activeOrderRecipeId = _activeProductionOrder?.recipeId;
+
+          for (final row in rows) {
+            if (row.productId.isEmpty || !row.hasCampaignTarget) continue;
+            final existing = nextRaw[row.productId];
+            if (existing == null) {
+              nextRaw[row.productId] = row;
+              continue;
+            }
+            // Caso um mesmo produto possua mais de uma receita na campanha, prioriza a receita da OP ativa ou a receita padrão
+            final rowMatchesActive =
+                activeOrderRecipeId != null &&
+                row.recipeId == activeOrderRecipeId;
+            final existingMatchesActive =
+                activeOrderRecipeId != null &&
+                existing.recipeId == activeOrderRecipeId;
+            if (rowMatchesActive && !existingMatchesActive) {
+              nextRaw[row.productId] = row;
+            } else if (!existingMatchesActive &&
+                row.isDefaultRecipe &&
+                !existing.isDefaultRecipe) {
+              nextRaw[row.productId] = row;
+            }
+          }
+
+          _rawTargetsByProductId = nextRaw;
+          _recomputeAndEmitLiveTargets();
+          _syncDailyTargetFromCampaignRowIfNeeded();
+          return _liveTargetsByProductId;
+        },
+        tag: 'ProductionRepository.refreshProductionTargetsFromSupabase',
+      );
+
+  /// Busca sob demanda o detalhamento completo da campanha para um produto específico,
+  /// priorizando a campanha vinculada à operação (`campaign_plan_id`).
+  Future<Result<KioskProductionTargetModel?>> fetchProductTargetDetail({
+    required String productId,
+    String? recipeId,
+  }) => Result.catchInAsync(
+    fn: () async {
+      final remote = remoteDatasource;
+      if (remote != null) {
+        final linkedPlanId = _resolveLinkedCampaignPlanId(
+          forProductId: productId,
+        );
+        final fetched = await remote.fetchProductProductionTarget(
+          productId: productId,
+          recipeId: recipeId,
+          linkedCampaignPlanId: linkedPlanId,
+        );
+        if (fetched != null &&
+            fetched.productId.isNotEmpty &&
+            fetched.hasCampaignTarget) {
+          _rawTargetsByProductId = {
+            ..._rawTargetsByProductId,
+            productId: fetched,
+          };
+          _recomputeAndEmitLiveTargets();
+          return _liveTargetsByProductId[productId];
+        }
+      }
+      return _liveTargetsByProductId[productId];
+    },
+    tag: 'ProductionRepository.fetchProductTargetDetail',
+  );
+
+  void _syncDailyTargetFromCampaignRowIfNeeded() {
+    final activeProdId = _activeBatch?.product.id;
+    if (activeProdId == null) return;
+    final rawRow = _rawTargetsByProductId[activeProdId];
+    if (rawRow == null) return;
+
+    // Quando há OPs programadas no dia na campanha (`today_planned_qty`), sincroniza como Meta do Dia para o Parabéns
+    if (rawRow.todayPlannedQty > 0 && _activeTargetEggs != rawRow.todayPlannedQty) {
+      _activeTargetEggs = rawRow.todayPlannedQty;
+      if (!_targetEggsController.isClosed) {
+        _targetEggsController.add(_activeTargetEggs);
+      }
+    }
+  }
+
+  void _recomputeAndEmitLiveTargets({String? onlyProductId}) {
+    if (_isDisposed) return;
+
+    if (onlyProductId != null && _liveTargetsByProductId.isNotEmpty) {
+      final raw = _rawTargetsByProductId[onlyProductId];
+      if (raw != null && raw.hasCampaignTarget) {
+        final localNet = _currentAccounting.netForProduct(onlyProductId);
+        _liveTargetsByProductId = {
+          ..._liveTargetsByProductId,
+          onlyProductId: raw.withLiveTodayProduction(localNet),
+        };
+        if (!_productionTargetsController.isClosed) {
+          _productionTargetsController.add(_liveTargetsByProductId);
+        }
+      }
+      return;
+    }
+
+    final nextLive = <String, KioskProductionTargetModel>{};
+    for (final entry in _rawTargetsByProductId.entries) {
+      if (!entry.value.hasCampaignTarget) continue;
+      final localNet = _currentAccounting.netForProduct(entry.key);
+      nextLive[entry.key] = entry.value.withLiveTodayProduction(localNet);
+    }
+
+    _liveTargetsByProductId = nextLive;
+    if (!_productionTargetsController.isClosed) {
+      _productionTargetsController.add(_liveTargetsByProductId);
+    }
   }
 
   /// Busca as Ordens de Produção (`public.production_orders`) planejadas ou em processo no Supabase.
@@ -306,6 +483,8 @@ final class ProductionRepository {
       if (!_availableOrdersController.isClosed) {
         _availableOrdersController.add(_availableProductionOrders);
       }
+      // Recarrega a campanha vinculada assim que as OPs (com `campaign_plan_id`) chegam do Supabase
+      unawaited(refreshProductionTargetsFromSupabase());
 
       // Se já existe um lote ativo vinculado a uma OP, atualiza a meta caso o gestor tenha editado a OP
       if (_activeBatch != null) {
@@ -476,6 +655,8 @@ final class ProductionRepository {
         _activeBatchUncountedDiscardOffset = 0;
         _uncountedDiscardOffset = 0;
         _closedBatchesCompletedBoxesToday = 0;
+        _closedBatchesNetTodayByProduct.clear();
+        _closedBatchesBoxesTodayByProduct.clear();
         if (!_activeBatchController.isClosed) {
           _activeBatchController.add(null);
         }
@@ -606,6 +787,7 @@ final class ProductionRepository {
         _activeBatchNetCountController.add(_activeBatchNetCount);
       }
 
+      final activeProdId = _activeBatch!.product.id;
       final newDailyGross = _currentAccounting.grossCount + delta;
       final newDailyNet =
           (newDailyGross +
@@ -614,14 +796,28 @@ final class ProductionRepository {
               .clamp(0, 99999999);
       final carryOver = currentActiveCarryOverUnits.clamp(0, boxCap - 1);
       final activeBoxes = (_activeBatchNetCount + carryOver) ~/ boxCap;
+      final closedProdNet = _closedBatchesNetTodayByProduct[activeProdId] ?? 0;
+      final closedProdBoxes =
+          _closedBatchesBoxesTodayByProduct[activeProdId] ?? 0;
+      final nextNetByProd = {
+        ..._currentAccounting.netByProductId,
+        activeProdId: closedProdNet + _activeBatchNetCount,
+      };
+      final nextBoxesByProd = {
+        ..._currentAccounting.completedBoxesByProductId,
+        activeProdId: closedProdBoxes + activeBoxes,
+      };
       _currentAccounting = _currentAccounting.copyWith(
         grossCount: newDailyGross,
         netCount: newDailyNet,
         completedBoxes: _closedBatchesCompletedBoxesToday + activeBoxes,
+        netByProductId: nextNetByProd,
+        completedBoxesByProductId: nextBoxesByProd,
       );
       if (!_dailyAccountingController.isClosed) {
         _dailyAccountingController.add(_currentAccounting);
       }
+      _recomputeAndEmitLiveTargets(onlyProductId: activeProdId);
 
       if (!_hitEventController.isClosed) {
         _hitEventController.add((
@@ -847,34 +1043,51 @@ final class ProductionRepository {
   }
 
   void _scheduleRemoteOrderProgressSync({bool immediate = false}) {
-    final orderId = _activeProductionOrder?.id;
+    final order = _activeProductionOrder;
+    final orderId = order?.id;
     final remote = remoteDatasource;
-    if (orderId == null || orderId.isEmpty || remote == null) return;
-
-    _orderProgressSyncTimer?.cancel();
-    if (immediate) {
-      unawaited(
-        remote.updateProductionOrderProgress(
-          orderId: orderId,
-          actualQty: _currentAccounting.netCount,
-          scrapQty: _currentAccounting.discardsCount,
-        ),
-      );
+    if (order == null || orderId == null || orderId.isEmpty || remote == null) {
       return;
     }
 
-    _orderProgressSyncTimer = Timer(const Duration(seconds: 2), () {
-      final currentOrderId = _activeProductionOrder?.id;
-      if (currentOrderId != null && currentOrderId.isNotEmpty) {
-        unawaited(
-          remote.updateProductionOrderProgress(
-            orderId: currentOrderId,
-            actualQty: _currentAccounting.netCount,
-            scrapQty: _currentAccounting.discardsCount,
-          ),
-        );
+    _orderProgressSyncTimer?.cancel();
+    void dispatchUpdate() {
+      final currentOrder = _activeProductionOrder;
+      final currentOrderId = currentOrder?.id;
+      if (currentOrder == null ||
+          currentOrderId == null ||
+          currentOrderId.isEmpty) {
+        return;
       }
-    });
+      final prodId = currentOrder.product.id;
+      final prodNet = _currentAccounting.netForProduct(prodId);
+      final prodScrap = _currentAccounting.discardsForProduct(prodId);
+      final shouldMarkInProgress = currentOrder.isPlanned;
+      if (shouldMarkInProgress) {
+        _activeProductionOrder = currentOrder.copyWith(
+          status: 'em_processo',
+          startedAt: currentOrder.startedAt ?? DateTime.now(),
+        );
+        if (!_activeOrderController.isClosed) {
+          _activeOrderController.add(_activeProductionOrder);
+        }
+      }
+      unawaited(
+        remote.updateProductionOrderProgress(
+          orderId: currentOrderId,
+          actualQty: prodNet,
+          scrapQty: prodScrap,
+          markInProgress: shouldMarkInProgress,
+        ),
+      );
+    }
+
+    if (immediate) {
+      dispatchUpdate();
+      return;
+    }
+
+    _orderProgressSyncTimer = Timer(const Duration(seconds: 2), dispatchUpdate);
   }
 
   /// Inicia ou troca a produção do dia a partir de uma Ordem de Produção (`ProductionOrderModel`),
@@ -905,6 +1118,11 @@ final class ProductionRepository {
             _targetEggsController.add(_activeTargetEggs);
           }
           _scheduleRemoteOrderProgressSync(immediate: true);
+          unawaited(
+            refreshProductionTargetsFromSupabase(
+              linkedCampaignPlanId: order.campaignPlanId,
+            ),
+          );
           return current;
         }
         final closeRes = await closeActiveBatch(
@@ -971,7 +1189,8 @@ final class ProductionRepository {
       final resolvedTarget =
           (targetEggs != null && targetEggs > 0)
           ? targetEggs
-          : (resolvedOrder?.plannedQty ?? 0);
+          : (resolvedOrder?.plannedQty ??
+                (_rawTargetsByProductId[product.id]?.todayPlannedQty ?? 0));
 
       int resolvedCarry = carryOverUnits ?? 0;
       if (carryOverUnits == null) {
@@ -1037,6 +1256,13 @@ final class ProductionRepository {
 
       await refreshDailyAccounting();
       _scheduleRemoteOrderProgressSync(immediate: true);
+      if (resolvedOrder?.campaignPlanId != null) {
+        unawaited(
+          refreshProductionTargetsFromSupabase(
+            linkedCampaignPlanId: resolvedOrder!.campaignPlanId,
+          ),
+        );
+      }
       return _activeBatch!;
     },
     tag: 'ProductionRepository.startProductionBatch',
@@ -1211,18 +1437,46 @@ final class ProductionRepository {
         );
       }
 
+      final activeProdId = _activeBatch?.product.id;
       final updatedDiscards = _currentAccounting.discardsCount + addedDiscards;
       final updatedNet =
           (_currentAccounting.netCount - addedDiscards).clamp(0, 99999999);
       final activeBoxes = isForActiveBatch
           ? ((_activeBatchNetCount + carryOver) ~/ boxCap)
           : 0;
+      final nextNetByProd = (isForActiveBatch && activeProdId != null)
+          ? {
+              ..._currentAccounting.netByProductId,
+              activeProdId:
+                  (_closedBatchesNetTodayByProduct[activeProdId] ?? 0) +
+                  _activeBatchNetCount,
+            }
+          : _currentAccounting.netByProductId;
+      final nextDiscardsByProd = (isForActiveBatch && activeProdId != null)
+          ? {
+              ..._currentAccounting.discardsByProductId,
+              activeProdId:
+                  (_currentAccounting.discardsForProduct(activeProdId)) +
+                  addedDiscards,
+            }
+          : _currentAccounting.discardsByProductId;
+      final nextBoxesByProd = (isForActiveBatch && activeProdId != null)
+          ? {
+              ..._currentAccounting.completedBoxesByProductId,
+              activeProdId:
+                  (_closedBatchesBoxesTodayByProduct[activeProdId] ?? 0) +
+                  activeBoxes,
+            }
+          : _currentAccounting.completedBoxesByProductId;
       _currentAccounting = _currentAccounting.copyWith(
         discardsCount: updatedDiscards,
         netCount: updatedNet,
         completedBoxes: isForActiveBatch
             ? (_closedBatchesCompletedBoxesToday + activeBoxes)
             : _currentAccounting.completedBoxes,
+        netByProductId: nextNetByProd,
+        discardsByProductId: nextDiscardsByProd,
+        completedBoxesByProductId: nextBoxesByProd,
       );
     } else if (deltaQty > 0) {
       if (isForActiveBatch) {
@@ -1231,6 +1485,7 @@ final class ProductionRepository {
           99999999,
         );
       }
+      final activeProdId = _activeBatch?.product.id;
       final updatedGross = _currentAccounting.grossCount + deltaQty;
       final updatedNet = (_currentAccounting.netCount + deltaQty).clamp(
         0,
@@ -1239,12 +1494,30 @@ final class ProductionRepository {
       final activeBoxes = isForActiveBatch
           ? ((_activeBatchNetCount + carryOver) ~/ boxCap)
           : 0;
+      final nextNetByProd = (isForActiveBatch && activeProdId != null)
+          ? {
+              ..._currentAccounting.netByProductId,
+              activeProdId:
+                  (_closedBatchesNetTodayByProduct[activeProdId] ?? 0) +
+                  _activeBatchNetCount,
+            }
+          : _currentAccounting.netByProductId;
+      final nextBoxesByProd = (isForActiveBatch && activeProdId != null)
+          ? {
+              ..._currentAccounting.completedBoxesByProductId,
+              activeProdId:
+                  (_closedBatchesBoxesTodayByProduct[activeProdId] ?? 0) +
+                  activeBoxes,
+            }
+          : _currentAccounting.completedBoxesByProductId;
       _currentAccounting = _currentAccounting.copyWith(
         grossCount: updatedGross,
         netCount: updatedNet,
         completedBoxes: isForActiveBatch
             ? (_closedBatchesCompletedBoxesToday + activeBoxes)
             : _currentAccounting.completedBoxes,
+        netByProductId: nextNetByProd,
+        completedBoxesByProductId: nextBoxesByProd,
       );
     }
     if (isForActiveBatch && !_activeBatchNetCountController.isClosed) {
@@ -1252,6 +1525,9 @@ final class ProductionRepository {
     }
     if (!_dailyAccountingController.isClosed) {
       _dailyAccountingController.add(_currentAccounting);
+    }
+    if (isForActiveBatch && _activeBatch != null) {
+      _recomputeAndEmitLiveTargets(onlyProductId: _activeBatch!.product.id);
     }
 
     final result = await _dao.addAdjustment(
@@ -1305,31 +1581,74 @@ final class ProductionRepository {
               .clamp(0, 99999999);
 
       int totalBoxes = accounting.completedBoxes;
+      var resolvedNetByProd = Map<String, int>.from(accounting.netByProductId);
+      var resolvedBoxesByProd = Map<String, int>.from(
+        accounting.completedBoxesByProductId,
+      );
+
       if (_activeBatch != null && isTodayQuery) {
+        final activeProdId = _activeBatch!.product.id;
         final activeLiveBoxes = (_activeBatchNetCount + carryOver) ~/ boxCap;
         if (_hitBuffer.isEmpty) {
           _closedBatchesCompletedBoxesToday = max(
             0,
             accounting.completedBoxes - activeLiveBoxes,
           );
+          _closedBatchesNetTodayByProduct
+            ..clear()
+            ..addAll(accounting.netByProductId);
+          _closedBatchesNetTodayByProduct[activeProdId] = max(
+            0,
+            (accounting.netByProductId[activeProdId] ?? 0) -
+                _activeBatchNetCount,
+          );
+          _closedBatchesBoxesTodayByProduct
+            ..clear()
+            ..addAll(accounting.completedBoxesByProductId);
+          _closedBatchesBoxesTodayByProduct[activeProdId] = max(
+            0,
+            (accounting.completedBoxesByProductId[activeProdId] ?? 0) -
+                activeLiveBoxes,
+          );
         }
         totalBoxes = max(
           accounting.completedBoxes,
           _closedBatchesCompletedBoxesToday + activeLiveBoxes,
         );
+        resolvedNetByProd[activeProdId] = max(
+          accounting.netByProductId[activeProdId] ?? 0,
+          (_closedBatchesNetTodayByProduct[activeProdId] ?? 0) +
+              _activeBatchNetCount,
+        );
+        resolvedBoxesByProd[activeProdId] = max(
+          accounting.completedBoxesByProductId[activeProdId] ?? 0,
+          (_closedBatchesBoxesTodayByProduct[activeProdId] ?? 0) +
+              activeLiveBoxes,
+        );
       } else if (isTodayQuery) {
         _closedBatchesCompletedBoxesToday = accounting.completedBoxes;
+        _closedBatchesNetTodayByProduct
+          ..clear()
+          ..addAll(accounting.netByProductId);
+        _closedBatchesBoxesTodayByProduct
+          ..clear()
+          ..addAll(accounting.completedBoxesByProductId);
       }
 
       accounting = accounting.copyWith(
         grossCount: resolvedGross,
         netCount: resolvedNet,
         completedBoxes: totalBoxes,
+        netByProductId: resolvedNetByProd,
+        completedBoxesByProductId: resolvedBoxesByProd,
       );
 
       _currentAccounting = accounting;
       if (!_dailyAccountingController.isClosed) {
         _dailyAccountingController.add(_currentAccounting);
+      }
+      if (isTodayQuery) {
+        _recomputeAndEmitLiveTargets();
       }
     }
     return result;
@@ -1362,5 +1681,6 @@ final class ProductionRepository {
     _activeOrderController.close();
     _targetEggsController.close();
     _availableOrdersController.close();
+    _productionTargetsController.close();
   }
 }

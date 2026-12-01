@@ -1,13 +1,16 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:gm_fabrica_monitoramento/src/core/themes/app_breakpoints.dart';
+import 'package:gm_fabrica_monitoramento/src/core/themes/app_motion.dart';
 import 'package:gm_fabrica_monitoramento/src/core/themes/app_spacing.dart';
 import 'package:gm_fabrica_monitoramento/src/core/themes/app_theme.dart';
 import 'package:gm_fabrica_monitoramento/src/core/widgets/app_states.dart';
 import 'package:gm_fabrica_monitoramento/src/core/widgets/kiosk_subpage_header.dart';
 import 'package:gm_fabrica_monitoramento/src/core/widgets/status_badge.dart';
+import 'package:gm_fabrica_monitoramento/src/domain/models/kiosk_production_target_model.dart';
 import 'package:gm_fabrica_monitoramento/src/domain/models/product_model.dart';
 import 'package:gm_fabrica_monitoramento/src/domain/models/production_order_model.dart';
 import 'package:gm_fabrica_monitoramento/src/features/production/ui/view_models/egg_count_view_model.dart';
+import 'package:gm_fabrica_monitoramento/src/features/production/ui/views/product_production_detail_view.dart';
 import 'package:signals/signals_flutter.dart';
 
 /// Tela completa para Seleção de Produto do Lote e Gerenciamento/Encerramento do Lote Ativo.
@@ -23,6 +26,7 @@ final class ProductSelectorView extends StatefulWidget {
 
 class _ProductSelectorViewState extends State<ProductSelectorView> {
   static const String _eggFilterKey = '__eggs__';
+  static const String _campaignFilterKey = '__campaign__';
 
   final TextEditingController _searchController = TextEditingController();
   String _searchQuery = '';
@@ -57,21 +61,31 @@ class _ProductSelectorViewState extends State<ProductSelectorView> {
     return list;
   }
 
-  List<ProductModel> _filterProducts(List<ProductModel> all) {
+  List<ProductModel> _filterProducts(
+    List<ProductModel> all,
+    Map<String, KioskProductionTargetModel> targetsByProduct,
+  ) {
     final q = _searchQuery.trim().toLowerCase();
     final hasAnyEggs = all.any((p) => p.isEgg);
-    final effectiveCategory =
-        (_selectedCategory == _eggFilterKey && !hasAnyEggs)
-        ? null
-        : _selectedCategory;
+    final hasAnyCampaign = targetsByProduct.values.any(
+      (t) => t.hasCampaignTarget,
+    );
+    String? effectiveCategory = _selectedCategory;
+    if (effectiveCategory == _eggFilterKey && !hasAnyEggs) {
+      effectiveCategory = null;
+    } else if (effectiveCategory == _campaignFilterKey && !hasAnyCampaign) {
+      effectiveCategory = hasAnyEggs ? _eggFilterKey : null;
+    }
 
     final filtered = <ProductModel>[
       for (final p in all)
         if ((effectiveCategory == null ||
                 (effectiveCategory == _eggFilterKey
                     ? p.isEgg
-                    : p.category.toLowerCase() ==
-                          effectiveCategory.toLowerCase())) &&
+                    : (effectiveCategory == _campaignFilterKey
+                          ? (targetsByProduct[p.id]?.hasCampaignTarget ?? false)
+                          : p.category.toLowerCase() ==
+                                effectiveCategory.toLowerCase()))) &&
             (q.isEmpty ||
                 p.name.toLowerCase().contains(q) ||
                 p.category.toLowerCase().contains(q) ||
@@ -80,15 +94,56 @@ class _ProductSelectorViewState extends State<ProductSelectorView> {
           p,
     ];
 
-    // Ordena priorizando Ovos no topo e depois ordem alfabética
+    // Ordena priorizando: OP aberta hoje -> Saldo pendente na campanha -> Cestas/Kits -> Ovos -> Meta concluída -> Alfabética
     filtered.sort((a, b) {
+      final ta = targetsByProduct[a.id];
+      final tb = targetsByProduct[b.id];
+
+      final aOpenToday = ta?.hasOpenTodayOrder ?? false;
+      final bOpenToday = tb?.hasOpenTodayOrder ?? false;
+      if (aOpenToday != bOpenToday) {
+        return aOpenToday ? -1 : 1;
+      }
+
+      final aPending = (ta?.remainingQty ?? 0) > 0;
+      final bPending = (tb?.remainingQty ?? 0) > 0;
+      if (aPending != bPending) {
+        return aPending ? -1 : 1;
+      }
+
+      if (aPending && bPending) {
+        final aUsedInKits = ta?.isUsedInOtherProducts ?? false;
+        final bUsedInKits = tb?.isUsedInOtherProducts ?? false;
+        if (aUsedInKits != bUsedInKits) {
+          return aUsedInKits ? -1 : 1;
+        }
+      }
+
       if (a.isEgg != b.isEgg) {
         return a.isEgg ? -1 : 1;
       }
+
+      final aHasTarget = ta?.hasTarget ?? false;
+      final bHasTarget = tb?.hasTarget ?? false;
+      if (aHasTarget != bHasTarget) {
+        return aHasTarget ? -1 : 1;
+      }
+
       return a.name.toLowerCase().compareTo(b.name.toLowerCase());
     });
 
     return filtered;
+  }
+
+  void _openProductDetails(BuildContext context, ProductModel product) {
+    Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => ProductProductionDetailView(
+          viewModel: widget.viewModel,
+          product: product,
+        ),
+      ),
+    );
   }
 
   Future<void> _confirmAndCloseBatch(BuildContext context) async {
@@ -261,20 +316,33 @@ class _ProductSelectorViewState extends State<ProductSelectorView> {
         child: SignalBuilder(
           builder: (context) {
             final allProducts = widget.viewModel.availableProducts.value;
+            final targetsByProduct =
+                widget.viewModel.productionTargetsByProduct.value;
+            final activeCampaignName =
+                widget.viewModel.activeCampaignName.value;
             final availableOrders =
                 widget.viewModel.availableProductionOrders.value;
             final activeOrder = widget.viewModel.activeProductionOrder.value;
             final hasAnyEggs = allProducts.any((p) => p.isEgg);
+            final hasAnyCampaign = targetsByProduct.values.any(
+              (t) => t.hasCampaignTarget,
+            );
             final nonEggCategories = _extractNonEggCategories(allProducts);
-            final filteredProducts = _filterProducts(allProducts);
+            final filteredProducts = _filterProducts(
+              allProducts,
+              targetsByProduct,
+            );
             final isSyncing = widget.viewModel.isSyncingProducts.value;
             final syncError = widget.viewModel.productsSyncError.value;
             final activeBatch = widget.viewModel.activeBatch.value;
             final isLocked = activeBatch != null;
-            final effectiveCategory =
-                (_selectedCategory == _eggFilterKey && !hasAnyEggs)
-                ? null
-                : _selectedCategory;
+            String? effectiveCategory = _selectedCategory;
+            if (effectiveCategory == _eggFilterKey && !hasAnyEggs) {
+              effectiveCategory = null;
+            } else if (effectiveCategory == _campaignFilterKey &&
+                !hasAnyCampaign) {
+              effectiveCategory = hasAnyEggs ? _eggFilterKey : null;
+            }
 
             return Padding(
               padding: EdgeInsets.symmetric(
@@ -288,9 +356,11 @@ class _ProductSelectorViewState extends State<ProductSelectorView> {
                     title: isLocked
                         ? 'LOTE EM ANDAMENTO'
                         : 'SELECIONAR PRODUTO DO LOTE',
-                    subtitle: isLocked
-                        ? 'A produção permanece aberta até o final do dia (00:00). Toque em outro produto para trocar.'
-                        : 'Filtrado primeiramente por Ovos • Produção permanece ativa até o final do dia',
+                    subtitle: activeCampaignName != null
+                        ? 'Campanha: $activeCampaignName • Toque no produto para produzir ou em Detalhes para analisar'
+                        : (isLocked
+                              ? 'A produção permanece aberta até o final do dia (00:00). Toque em outro produto para trocar.'
+                              : 'Filtrado primeiramente por Ovos • Produção permanece ativa até o final do dia'),
                     icon: isLocked
                         ? Icons.inventory_rounded
                         : Icons.play_circle_fill_rounded,
@@ -387,9 +457,9 @@ class _ProductSelectorViewState extends State<ProductSelectorView> {
                           const SizedBox(width: AppSpacing.sm),
                           StatusBadge(
                             label:
-                                widget.viewModel.dailyTargetEggs.value > 0
-                                ? 'Total: ${widget.viewModel.dailyNetCount.value}/${widget.viewModel.dailyTargetEggs.value} (${widget.viewModel.dailyTargetPercent.value}%) • Caixas: ${widget.viewModel.dailyCompletedBoxes.value}'
-                                : 'Total: ${widget.viewModel.dailyNetCount.value} • Caixas: ${widget.viewModel.dailyCompletedBoxes.value}',
+                                widget.viewModel.hasProductTotalTarget.value
+                                ? 'Falta: ${widget.viewModel.productTotalRemainingQty.value} • Feito: ${widget.viewModel.productTotalCompletedQty.value}/${widget.viewModel.productTotalTargetQty.value} (${widget.viewModel.productTotalPercent.value}%)'
+                                : 'Total hoje: ${widget.viewModel.dailyNetCount.value} • Caixas: ${widget.viewModel.dailyCompletedBoxes.value}',
                             color: AppTheme.successGreen,
                             compact: !isTablet,
                           ),
@@ -619,6 +689,30 @@ class _ProductSelectorViewState extends State<ProductSelectorView> {
                                   ),
                                   const SizedBox(width: 6),
                                 ],
+                                if (hasAnyCampaign) ...[
+                                  FilterChip(
+                                    key: const ValueKey(
+                                      'filter_chip_campanha',
+                                    ),
+                                    label: Text(
+                                      'CAMPANHA',
+                                      style: TextStyle(
+                                        fontSize: isTablet ? 12.5 : 11,
+                                        fontWeight: FontWeight.w800,
+                                      ),
+                                    ),
+                                    selected:
+                                        effectiveCategory == _campaignFilterKey,
+                                    visualDensity: isTablet
+                                        ? VisualDensity.standard
+                                        : VisualDensity.compact,
+                                    onSelected: (_) => setState(
+                                      () => _selectedCategory =
+                                          _campaignFilterKey,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                ],
                                 FilterChip(
                                   key: const ValueKey('filter_chip_todos'),
                                   label: Text(
@@ -709,12 +803,13 @@ class _ProductSelectorViewState extends State<ProductSelectorView> {
                         return LayoutBuilder(
                           builder: (context, constraints) {
                             final cols =
-                                constraints.maxWidth >= AppBreakpoints.mediumMax
-                                ? 4
+                                constraints.maxWidth >=
+                                    AppBreakpoints.expandedMax
+                                ? 3
                                 : (constraints.maxWidth >=
                                           AppBreakpoints.compactMax
-                                      ? 3
-                                      : 2);
+                                      ? 2
+                                      : 1);
 
                             return GridView.builder(
                               padding: const EdgeInsets.only(bottom: 4),
@@ -725,156 +820,31 @@ class _ProductSelectorViewState extends State<ProductSelectorView> {
                                         isTablet ? AppSpacing.sm : AppSpacing.xs,
                                     crossAxisSpacing:
                                         isTablet ? AppSpacing.sm : AppSpacing.xs,
-                                    mainAxisExtent: isTablet ? 108 : 86,
+                                    mainAxisExtent: isTablet ? 148 : 118,
                                   ),
                               itemCount: filteredProducts.length,
                               itemBuilder: (context, index) {
                                 final product = filteredProducts[index];
                                 final isCurrent =
                                     activeBatch?.product.id == product.id;
+                                final target = targetsByProduct[product.id];
+                                final todayProdNet = widget.viewModel
+                                    .todayNetForProduct(product.id);
 
-                                return Card.outlined(
-                                  margin: EdgeInsets.zero,
-                                  color: isCurrent
-                                      ? colorScheme.primaryContainer
-                                      : colorScheme.surfaceContainerHighest,
-                                  shape: RoundedRectangleBorder(
-                                    borderRadius: AppSpacing.borderRadiusMd,
-                                    side: BorderSide(
-                                      color: isCurrent
-                                          ? colorScheme.primary
-                                          : colorScheme.outlineVariant,
-                                      width: isCurrent ? 2.0 : 1.0,
-                                    ),
-                                  ),
-                                  child: InkWell(
-                                    borderRadius: AppSpacing.borderRadiusMd,
-                                    onTap: () => _confirmAndSwitchProduct(
-                                      context,
-                                      product,
-                                    ),
-                                    child: Padding(
-                                      padding: EdgeInsets.symmetric(
-                                        horizontal: isTablet
-                                            ? AppSpacing.md
-                                            : AppSpacing.sm,
-                                        vertical: isTablet ? 12 : 8,
+                                return _ProductCatalogCard(
+                                  product: product,
+                                  target: target,
+                                  todayProdNet: todayProdNet,
+                                  isCurrent: isCurrent,
+                                  isLocked: isLocked,
+                                  isTablet: isTablet,
+                                  onSelectProduct: () =>
+                                      _confirmAndSwitchProduct(
+                                        context,
+                                        product,
                                       ),
-                                      child: Column(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.start,
-                                        mainAxisAlignment:
-                                            MainAxisAlignment.spaceBetween,
-                                        children: [
-                                          Row(
-                                            children: [
-                                              Expanded(
-                                                child: Text(
-                                                  product.name,
-                                                  maxLines: 1,
-                                                  overflow:
-                                                      TextOverflow.ellipsis,
-                                                  style: theme
-                                                      .textTheme
-                                                      .titleSmall
-                                                      ?.copyWith(
-                                                        fontWeight:
-                                                            FontWeight.w900,
-                                                        fontSize: isTablet
-                                                            ? 15
-                                                            : 13,
-                                                        color: isCurrent
-                                                            ? colorScheme
-                                                                  .onPrimaryContainer
-                                                            : colorScheme
-                                                                  .onSurface,
-                                                      ),
-                                                ),
-                                              ),
-                                              if (isCurrent)
-                                                Icon(
-                                                  Icons.check_circle_rounded,
-                                                  size: isTablet ? 20 : 16,
-                                                  color: colorScheme.primary,
-                                                )
-                                              else if (isLocked)
-                                                Icon(
-                                                  Icons.swap_horiz_rounded,
-                                                  size: isTablet ? 20 : 16,
-                                                  color: colorScheme.primary,
-                                                )
-                                              else
-                                                Icon(
-                                                  Icons
-                                                      .play_circle_outline_rounded,
-                                                  size: isTablet ? 20 : 16,
-                                                  color: colorScheme.primary,
-                                                ),
-                                            ],
-                                          ),
-                                          Row(
-                                            mainAxisAlignment:
-                                                MainAxisAlignment.spaceBetween,
-                                            children: [
-                                              Flexible(
-                                                child: Text(
-                                                  '${product.unitWeightGrams}g • Caixa: ${product.defaultBoxCapacity} un',
-                                                  maxLines: 1,
-                                                  overflow:
-                                                      TextOverflow.ellipsis,
-                                                  style: theme
-                                                      .textTheme
-                                                      .bodySmall
-                                                      ?.copyWith(
-                                                        fontSize: isTablet
-                                                            ? 13
-                                                            : null,
-                                                        fontWeight:
-                                                            FontWeight.w700,
-                                                        color: isCurrent
-                                                            ? colorScheme
-                                                                  .onPrimaryContainer
-                                                                  .withValues(
-                                                                    alpha: 0.9,
-                                                                  )
-                                                            : colorScheme
-                                                                  .onSurfaceVariant,
-                                                        fontFeatures: const [
-                                                          FontFeature.tabularFigures(),
-                                                        ],
-                                                      ),
-                                                ),
-                                              ),
-                                              const SizedBox(width: 4),
-                                              Container(
-                                                padding: EdgeInsets.symmetric(
-                                                  horizontal: isTablet ? 8 : 6,
-                                                  vertical: isTablet ? 4 : 2,
-                                                ),
-                                                decoration: BoxDecoration(
-                                                  color: colorScheme
-                                                      .surfaceContainer,
-                                                  borderRadius: AppSpacing
-                                                      .borderRadiusXs,
-                                                ),
-                                                child: Text(
-                                                  product.category
-                                                      .toUpperCase(),
-                                                  style: TextStyle(
-                                                    fontSize:
-                                                        isTablet ? 11 : 9.5,
-                                                    fontWeight: FontWeight.w800,
-                                                    color: colorScheme
-                                                        .onSurfaceVariant,
-                                                  ),
-                                                ),
-                                              ),
-                                            ],
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                  ),
+                                  onOpenDetails: () =>
+                                      _openProductDetails(context, product),
                                 );
                               },
                             );
@@ -887,6 +857,253 @@ class _ProductSelectorViewState extends State<ProductSelectorView> {
               ),
             );
           },
+        ),
+      ),
+    );
+  }
+}
+
+final class _ProductCatalogCard extends StatelessWidget {
+  final ProductModel product;
+  final KioskProductionTargetModel? target;
+  final int todayProdNet;
+  final bool isCurrent;
+  final bool isLocked;
+  final bool isTablet;
+  final VoidCallback onSelectProduct;
+  final VoidCallback onOpenDetails;
+
+  const _ProductCatalogCard({
+    required this.product,
+    required this.target,
+    required this.todayProdNet,
+    required this.isCurrent,
+    required this.isLocked,
+    required this.isTablet,
+    required this.onSelectProduct,
+    required this.onOpenDetails,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
+    final hasTarget =
+        target != null &&
+        target!.hasCampaignTarget &&
+        (target!.targetQty ?? 0) > 0;
+    final isDone = hasTarget && target!.isTargetCompleted;
+    final accentColor = isDone ? AppTheme.successGreen : colorScheme.primary;
+
+    return Card.outlined(
+      margin: EdgeInsets.zero,
+      color: isCurrent
+          ? colorScheme.primaryContainer
+          : colorScheme.surfaceContainerHighest,
+      shape: RoundedRectangleBorder(
+        borderRadius: AppSpacing.borderRadiusMd,
+        side: BorderSide(
+          color: isCurrent ? colorScheme.primary : colorScheme.outlineVariant,
+          width: isCurrent ? 2.0 : 1.0,
+        ),
+      ),
+      child: InkWell(
+        borderRadius: AppSpacing.borderRadiusMd,
+        onTap: onSelectProduct,
+        child: Padding(
+          padding: EdgeInsets.symmetric(
+            horizontal: isTablet ? AppSpacing.md : AppSpacing.sm,
+            vertical: isTablet ? 10 : 7,
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              // Linha 1: Nome do Produto + Ícone Cesta/Kit + Botão Tonal 'Detalhes' + Ícone de Ação
+              Row(
+                children: [
+                  Expanded(
+                    child: Row(
+                      children: [
+                        Flexible(
+                          child: Text(
+                            product.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.titleSmall?.copyWith(
+                              fontWeight: FontWeight.w900,
+                              fontSize: isTablet ? 14.5 : 12.5,
+                              color: isCurrent
+                                  ? colorScheme.onPrimaryContainer
+                                  : colorScheme.onSurface,
+                            ),
+                          ),
+                        ),
+                        if (target?.isUsedInOtherProducts == true) ...[
+                          const SizedBox(width: 4),
+                          Icon(
+                            Icons.redeem_rounded,
+                            size: isTablet ? 15 : 13,
+                            color: colorScheme.secondary,
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  FilledButton.tonalIcon(
+                    key: ValueKey('product_detail_btn_${product.id}'),
+                    style: FilledButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      minimumSize: Size(0, isTablet ? 32 : 26),
+                      padding: EdgeInsets.symmetric(
+                        horizontal: isTablet ? 10 : 7,
+                        vertical: 2,
+                      ),
+                      backgroundColor: colorScheme.surfaceContainerLow,
+                      foregroundColor: colorScheme.onSurface,
+                    ),
+                    onPressed: onOpenDetails,
+                    icon: Icon(
+                      Icons.analytics_outlined,
+                      size: isTablet ? 15 : 13,
+                      color: colorScheme.primary,
+                    ),
+                    label: Text(
+                      'Detalhes',
+                      style: TextStyle(
+                        fontSize: isTablet ? 11.5 : 10,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Icon(
+                    isCurrent
+                        ? Icons.check_circle_rounded
+                        : (isLocked
+                              ? Icons.swap_horiz_rounded
+                              : Icons.play_circle_outline_rounded),
+                    size: isTablet ? 20 : 16,
+                    color: colorScheme.primary,
+                  ),
+                ],
+              ),
+
+              // Linha 2: Produção (Meta / Feito / Falta + Barra de Progresso)
+              if (hasTarget)
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Flexible(
+                          child: Text(
+                            isDone
+                                ? 'Concluído (100%)'
+                                : 'Falta: ${target!.remainingQty} (${target!.remainingBoxesShortLabel})',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              fontWeight: FontWeight.w900,
+                              fontSize: isTablet ? 12.5 : 10.5,
+                              color: accentColor,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          'Feito: ${target!.completedQty} / ${target!.targetQty}',
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            fontWeight: FontWeight.w800,
+                            fontSize: isTablet ? 12 : 10,
+                            color: isCurrent
+                                ? colorScheme.onPrimaryContainer
+                                : colorScheme.onSurfaceVariant,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ],
+                    ),
+                    SizedBox(height: isTablet ? 5 : 3),
+                    SmoothProgressBar(
+                      value: target!.progressFraction,
+                      minHeight: isTablet ? 6 : 4.5,
+                      progressColor: accentColor,
+                      backgroundColor: colorScheme.surfaceContainerLow,
+                      borderRadius: AppSpacing.borderRadiusXs,
+                    ),
+                  ],
+                )
+              else
+                Text(
+                  todayProdNet > 0
+                      ? 'Feito hoje: $todayProdNet un • Sem meta na campanha'
+                      : 'Sem meta ativa na campanha',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    fontSize: isTablet ? 11.5 : 10,
+                    fontWeight: todayProdNet > 0
+                        ? FontWeight.w800
+                        : FontWeight.w600,
+                    color: todayProdNet > 0
+                        ? AppTheme.successGreen
+                        : colorScheme.onSurfaceVariant,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+
+              // Linha 3: Gramatura + Caixa + Categoria
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Flexible(
+                    child: Text(
+                      '${product.unitWeightGrams}g • Caixa: ${product.defaultBoxCapacity} un',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        fontSize: isTablet ? 12 : 10.5,
+                        fontWeight: FontWeight.w700,
+                        color: isCurrent
+                            ? colorScheme.onPrimaryContainer.withValues(
+                                alpha: 0.9,
+                              )
+                            : colorScheme.onSurfaceVariant,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Container(
+                    padding: EdgeInsets.symmetric(
+                      horizontal: isTablet ? 7 : 5,
+                      vertical: isTablet ? 2.5 : 1.5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: colorScheme.surfaceContainer,
+                      borderRadius: AppSpacing.borderRadiusXs,
+                    ),
+                    child: Text(
+                      product.category.toUpperCase(),
+                      style: TextStyle(
+                        fontSize: isTablet ? 10.5 : 9,
+                        fontWeight: FontWeight.w800,
+                        color: colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
         ),
       ),
     );

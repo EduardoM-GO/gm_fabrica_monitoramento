@@ -616,6 +616,7 @@ final class ProductionDao extends DatabaseAccessor<AppDatabase>
       int dailyDiscards = 0;
       int dailyAdditions = 0;
       final Map<String, int> netDeltaByBatch = {};
+      final Map<String, int> discardsByBatch = {};
       if (batchIds.isNotEmpty) {
         final adjustments = await (select(batchAdjustmentsTable)..where(
           (a) =>
@@ -628,12 +629,19 @@ final class ProductionDao extends DatabaseAccessor<AppDatabase>
           netDeltaByBatch[adj.batchId] =
               (netDeltaByBatch[adj.batchId] ?? 0) + adj.deltaQty;
           if (adj.deltaQty < 0) {
-            dailyDiscards += adj.deltaQty.abs();
+            final absDisc = adj.deltaQty.abs();
+            dailyDiscards += absDisc;
+            discardsByBatch[adj.batchId] =
+                (discardsByBatch[adj.batchId] ?? 0) + absDisc;
           } else if (adj.deltaQty > 0) {
             dailyAdditions += adj.deltaQty;
           }
         }
       }
+
+      final Map<String, int> netByProductId = {};
+      final Map<String, int> discardsByProductId = {};
+      final Map<String, int> completedBoxesByProductId = {};
 
       for (final row in batchRows) {
         final b = row.readTable(productionBatchesTable);
@@ -657,7 +665,14 @@ final class ProductionDao extends DatabaseAccessor<AppDatabase>
             : (p.unitWeightGrams >= 500 ? 40 : 50);
         final rawCarry = carryOverByBatchId[b.id] ?? b.carryOverUnits;
         final carryOver = rawCarry.clamp(0, boxCap - 1);
-        completedBoxes += ((batchNet + carryOver) ~/ boxCap);
+        final batchBoxes = (batchNet + carryOver) ~/ boxCap;
+        completedBoxes += batchBoxes;
+
+        netByProductId[p.id] = (netByProductId[p.id] ?? 0) + batchNet;
+        discardsByProductId[p.id] =
+            (discardsByProductId[p.id] ?? 0) + (discardsByBatch[b.id] ?? 0);
+        completedBoxesByProductId[p.id] =
+            (completedBoxesByProductId[p.id] ?? 0) + batchBoxes;
       }
 
       final totalGross = dailyGrossCount + dailyAdditions;
@@ -669,6 +684,9 @@ final class ProductionDao extends DatabaseAccessor<AppDatabase>
         discardsCount: dailyDiscards,
         netCount: netCount,
         completedBoxes: completedBoxes,
+        netByProductId: netByProductId,
+        discardsByProductId: discardsByProductId,
+        completedBoxesByProductId: completedBoxesByProductId,
       );
     },
     tag: 'ProductionDao.getDailyAccounting',

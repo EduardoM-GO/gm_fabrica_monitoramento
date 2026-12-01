@@ -6,6 +6,7 @@ import 'package:gm_fabrica_monitoramento/src/data/local/enum/adjustment_reason_e
 import 'package:gm_fabrica_monitoramento/src/data/services/audio_service.dart';
 import 'package:gm_fabrica_monitoramento/src/data/websocket/raw_data/room_raw_data.dart';
 import 'package:gm_fabrica_monitoramento/src/domain/models/daily_production_accounting_model.dart';
+import 'package:gm_fabrica_monitoramento/src/domain/models/kiosk_production_target_model.dart';
 import 'package:gm_fabrica_monitoramento/src/domain/models/product_model.dart';
 import 'package:gm_fabrica_monitoramento/src/domain/models/production_batch_model.dart';
 import 'package:gm_fabrica_monitoramento/src/domain/models/production_order_model.dart';
@@ -28,13 +29,28 @@ final class EggCountViewModel {
   late final Computed<String> productName;
   late final Signal<int> defaultBoxCapacity;
 
-  // --- Signals da Meta do Dia (Ordem de Produção) ---
+  // --- Signals da Meta do Dia (usada exclusivamente para o Parabéns por produto) ---
   late final Signal<int> dailyTargetEggs;
   late final Computed<bool> hasDailyTarget;
   late final Computed<double> dailyTargetProgress;
   late final Computed<int> dailyTargetPercent;
   late final Computed<bool> isDailyTargetReached;
   late final Signal<bool> isCelebratingGoal;
+  late final Signal<bool> isCelebratingCampaignTotal;
+
+  // --- Signals de Produção Total / Campanha do Produto (Exibição Principal & Listagem) ---
+  late final Signal<Map<String, KioskProductionTargetModel>>
+  productionTargetsByProduct;
+  late final Computed<String?> activeCampaignName;
+  late final Computed<bool> hasActiveCampaign;
+  late final Computed<KioskProductionTargetModel?> activeProductTarget;
+  late final Computed<bool> hasProductTotalTarget;
+  late final Computed<int> productTotalTargetQty;
+  late final Computed<int> productTotalCompletedQty;
+  late final Computed<int> productTotalRemainingQty;
+  late final Computed<double> productTotalProgress;
+  late final Computed<int> productTotalPercent;
+  late final Computed<bool> isProductTotalTargetReached;
 
   // --- Signals de Contagem do Lote & Caixa ---
   late final Signal<int> batchManualAdditions;
@@ -56,6 +72,10 @@ final class EggCountViewModel {
   late final Signal<int> dailyDiscardsCount;
   late final Signal<int> dailyNetCount;
   late final Signal<int> dailyCompletedBoxes;
+  late final Signal<Map<String, int>> dailyNetByProduct;
+  late final Signal<Map<String, int>> dailyCompletedBoxesByProduct;
+  late final Computed<int> activeProductTodayNetCount;
+  late final Computed<int> activeProductTodayBoxes;
 
   // --- Signals de Telemetria, Sala e Alertas em Tempo Real (Micro-States) ---
   late final Signal<bool> isConveyorRunningWithoutBatch;
@@ -87,6 +107,7 @@ final class EggCountViewModel {
   StreamSubscription? _roomSub;
   StreamSubscription? _carryOverSub;
   StreamSubscription? _activeBatchNetSub;
+  StreamSubscription? _productionTargetsSub;
   Timer? _hitAnimationTimer;
   Timer? _rapidPulseClearTimer;
   Timer? _speedTickerTimer;
@@ -129,8 +150,70 @@ final class EggCountViewModel {
     dailyDiscardsCount = signal<int>(initialAccounting.discardsCount);
     dailyNetCount = signal<int>(initialAccounting.netCount);
     dailyCompletedBoxes = signal<int>(initialAccounting.completedBoxes);
+    dailyNetByProduct = signal<Map<String, int>>(
+      initialAccounting.netByProductId,
+    );
+    dailyCompletedBoxesByProduct = signal<Map<String, int>>(
+      initialAccounting.completedBoxesByProductId,
+    );
+    activeProductTodayNetCount = computed<int>(() {
+      final prodId = activeBatch.value?.product.id;
+      if (prodId == null || prodId.isEmpty) return 0;
+      return dailyNetByProduct.value[prodId] ?? 0;
+    });
+    activeProductTodayBoxes = computed<int>(() {
+      final prodId = activeBatch.value?.product.id;
+      if (prodId == null || prodId.isEmpty) return 0;
+      return dailyCompletedBoxesByProduct.value[prodId] ?? 0;
+    });
 
-    // Meta do dia (herdada da Ordem de Produção do Supabase)
+    // Metas totais / Campanha por produto (v_kiosk_campaign_production + reconciliação 0ms)
+    productionTargetsByProduct =
+        signal<Map<String, KioskProductionTargetModel>>(
+          _repository.currentProductionTargetsByProduct,
+        );
+    activeCampaignName = computed<String?>(() {
+      for (final target in productionTargetsByProduct.value.values) {
+        final name = target.campaignName?.trim();
+        if (target.hasCampaignTarget && name != null && name.isNotEmpty) {
+          return name;
+        }
+      }
+      return null;
+    });
+    hasActiveCampaign = computed<bool>(() => activeCampaignName.value != null);
+    activeProductTarget = computed<KioskProductionTargetModel?>(() {
+      final prodId = activeBatch.value?.product.id;
+      if (prodId == null || prodId.isEmpty) return null;
+      return productionTargetsByProduct.value[prodId];
+    });
+    hasProductTotalTarget = computed<bool>(() {
+      final t = activeProductTarget.value;
+      return hasActiveBatch.value &&
+          t != null &&
+          t.hasCampaignTarget &&
+          (t.targetQty ?? 0) > 0;
+    });
+    productTotalTargetQty = computed<int>(
+      () => activeProductTarget.value?.targetQty ?? 0,
+    );
+    productTotalCompletedQty = computed<int>(
+      () => activeProductTarget.value?.completedQty ?? 0,
+    );
+    productTotalRemainingQty = computed<int>(
+      () => activeProductTarget.value?.remainingQty ?? 0,
+    );
+    productTotalProgress = computed<double>(
+      () => activeProductTarget.value?.progressFraction ?? 0.0,
+    );
+    productTotalPercent = computed<int>(
+      () => activeProductTarget.value?.progressPercent ?? 0,
+    );
+    isProductTotalTargetReached = computed<bool>(
+      () => hasProductTotalTarget.value && productTotalRemainingQty.value <= 0,
+    );
+
+    // Meta do dia por produto (usada exclusivamente para disparar o Parabéns)
     dailyTargetEggs = signal<int>(_repository.currentActiveTargetEggs);
     hasDailyTarget = computed<bool>(
       () => hasActiveBatch.value && dailyTargetEggs.value > 0,
@@ -138,20 +221,29 @@ final class EggCountViewModel {
     dailyTargetProgress = computed<double>(() {
       final target = dailyTargetEggs.value;
       if (target <= 0) return 0.0;
-      return (dailyNetCount.value / target).clamp(0.0, 1.0);
+      return (activeProductTodayNetCount.value / target).clamp(0.0, 1.0);
     });
     dailyTargetPercent = computed<int>(() {
       final target = dailyTargetEggs.value;
       if (target <= 0) return 0;
-      return ((dailyNetCount.value * 100) / target).round().clamp(0, 999);
+      return ((activeProductTodayNetCount.value * 100) / target).round().clamp(
+        0,
+        999,
+      );
     });
     isDailyTargetReached = computed<bool>(() {
       final target = dailyTargetEggs.value;
-      return hasActiveBatch.value && target > 0 && dailyNetCount.value >= target;
+      return hasActiveBatch.value &&
+          target > 0 &&
+          activeProductTodayNetCount.value >= target;
     });
     isCelebratingGoal = signal<bool>(false);
+    isCelebratingCampaignTotal = signal<bool>(false);
     if (isDailyTargetReached.value) {
-      _celebratedGoalKeys.add(_currentGoalCelebrationKey());
+      _celebratedGoalKeys.add(_currentDailyGoalCelebrationKey());
+    }
+    if (isProductTotalTargetReached.value) {
+      _celebratedGoalKeys.add(_currentCampaignGoalCelebrationKey());
     }
 
     // Contagem bruta e contagem efetiva líquida do lote ativo
@@ -282,33 +374,72 @@ final class EggCountViewModel {
       ? 'Sala: ${room.temp.toStringAsFixed(1)} °C • ${room.humidity.toStringAsFixed(0)}% UR'
       : 'Sala: --.- °C • --% UR';
 
-  String _currentGoalCelebrationKey() {
-    final orderId = activeProductionOrder.value?.id;
-    final batchId = activeBatch.value?.id ?? 'no_batch';
+  String _currentDailyGoalCelebrationKey() {
+    final prodId = activeBatch.value?.product.id ?? 'no_prod';
+    final orderId = activeProductionOrder.value?.id ?? prodId;
     final target = dailyTargetEggs.value;
-    return '${orderId ?? batchId}_$target';
+    return 'daily_${orderId}_$target';
+  }
+
+  String _currentCampaignGoalCelebrationKey() {
+    final prodId = activeBatch.value?.product.id ?? 'no_prod';
+    final planId = activeProductTarget.value?.campaignPlanId ?? 'no_plan';
+    final total = productTotalTargetQty.value;
+    return 'campaign_${planId}_${prodId}_$total';
   }
 
   void _checkGoalCelebration({
-    required int previousNet,
-    required int currentNet,
+    required int previousProductNet,
+    required int currentProductNet,
   }) {
-    final target = dailyTargetEggs.value;
-    if (!hasActiveBatch.value || target <= 0) return;
+    if (!hasActiveBatch.value || currentProductNet <= previousProductNet) {
+      return;
+    }
 
-    final key = _currentGoalCelebrationKey();
-    if (previousNet < target &&
-        currentNet >= target &&
-        !_celebratedGoalKeys.contains(key)) {
-      _celebratedGoalKeys.add(key);
-      triggerGoalCelebration();
+    // 1. Verifica atingimento da Meta do Dia lançada no ERP para este produto
+    final dailyTarget = dailyTargetEggs.value;
+    if (dailyTarget > 0) {
+      final dailyKey = _currentDailyGoalCelebrationKey();
+      if (previousProductNet < dailyTarget &&
+          currentProductNet >= dailyTarget &&
+          !_celebratedGoalKeys.contains(dailyKey)) {
+        _celebratedGoalKeys.add(dailyKey);
+        final targetModel = activeProductTarget.value;
+        // Se a meta total do produto já era apenas a OP do dia (`daily_order`), marca também a chave total
+        if (targetModel != null && !targetModel.hasCampaignTarget) {
+          _celebratedGoalKeys.add(_currentCampaignGoalCelebrationKey());
+        }
+        triggerGoalCelebration(isCampaignTotal: false);
+        return;
+      }
+    }
+
+    // 2. Verifica se zerou 100% do total faltante da Campanha deste produto
+    final targetModel = activeProductTarget.value;
+    if (targetModel != null &&
+        targetModel.hasCampaignTarget &&
+        (targetModel.targetQty ?? 0) > 0 &&
+        (targetModel.remainingQty ?? 1) <= 0) {
+      final delta = currentProductNet - previousProductNet;
+      final prevRemaining = (targetModel.remainingQty ?? 0) + delta;
+      final campKey = _currentCampaignGoalCelebrationKey();
+      if (prevRemaining > 0 && !_celebratedGoalKeys.contains(campKey)) {
+        _celebratedGoalKeys.add(campKey);
+        triggerGoalCelebration(isCampaignTotal: true);
+      }
     }
   }
 
   /// Aciona o modal/overlay festivo de parabéns por meta cumprida (e fecha automaticamente após 7s)
-  void triggerGoalCelebration() {
+  void triggerGoalCelebration({bool? isCampaignTotal}) {
     if (_isDisposed) return;
-    isCelebratingGoal.value = true;
+    final resolvedCampaignMode =
+        isCampaignTotal ??
+        (!isDailyTargetReached.value && isProductTotalTargetReached.value);
+    batch(() {
+      isCelebratingCampaignTotal.value = resolvedCampaignMode;
+      isCelebratingGoal.value = true;
+    });
     _audioService?.playGoalCompleted();
     _goalCelebrationTimer?.cancel();
     _goalCelebrationTimer = Timer(const Duration(seconds: 7), () {
@@ -349,9 +480,9 @@ final class EggCountViewModel {
 
     _targetEggsSub = _repository.activeTargetEggsStream.listen((target) {
       dailyTargetEggs.value = target;
-      if (target > 0 && dailyNetCount.value >= target) {
+      if (target > 0 && activeProductTodayNetCount.value >= target) {
         // Se a OP já veio com meta atingida na abertura/restauração, marca como já celebrada
-        _celebratedGoalKeys.add(_currentGoalCelebrationKey());
+        _celebratedGoalKeys.add(_currentDailyGoalCelebrationKey());
       }
     });
 
@@ -360,6 +491,16 @@ final class EggCountViewModel {
     ) {
       availableProductionOrders.value = orders;
     });
+
+    _productionTargetsSub = _repository.productionTargetsByProductStream.listen(
+      (targetsMap) {
+        productionTargetsByProduct.value = targetsMap;
+        if (isProductTotalTargetReached.value &&
+            activeProductTodayNetCount.value == 0) {
+          _celebratedGoalKeys.add(_currentCampaignGoalCelebrationKey());
+        }
+      },
+    );
 
     // 2. Eventos de pulso em tempo real (0ms latência)
     _hitEventSub = _repository.hitEventStream.listen((event) {
@@ -419,7 +560,10 @@ final class EggCountViewModel {
   }
 
   void _updateDailyAccounting(DailyProductionAccountingModel accounting) {
-    final prevNet = dailyNetCount.value;
+    final activeProdId = activeBatch.value?.product.id;
+    final prevProdNet = activeProdId != null
+        ? (dailyNetByProduct.value[activeProdId] ?? 0)
+        : 0;
     batch(() {
       if (dailyGrossCount.value != accounting.grossCount) {
         dailyGrossCount.value = accounting.grossCount;
@@ -433,10 +577,18 @@ final class EggCountViewModel {
       if (dailyCompletedBoxes.value != accounting.completedBoxes) {
         dailyCompletedBoxes.value = accounting.completedBoxes;
       }
+      dailyNetByProduct.value = accounting.netByProductId;
+      dailyCompletedBoxesByProduct.value =
+          accounting.completedBoxesByProductId;
+      productionTargetsByProduct.value =
+          _repository.currentProductionTargetsByProduct;
     });
+    final nextProdNet = activeProdId != null
+        ? accounting.netForProduct(activeProdId)
+        : 0;
     _checkGoalCelebration(
-      previousNet: prevNet,
-      currentNet: accounting.netCount,
+      previousProductNet: prevProdNet,
+      currentProductNet: nextProdNet,
     );
   }
 
@@ -566,13 +718,37 @@ final class EggCountViewModel {
 
   // --- Comandos do Operador ---
 
-  /// Sincroniza sob demanda a lista de produtos e Ordens de Produção ativas do Supabase
+  /// Sincroniza sob demanda a lista de produtos, Ordens de Produção e Metas de Campanha do Supabase
   Future<Result<List<ProductModel>>> refreshProducts() {
     unawaited(
       _repository.refreshProductionOrdersFromSupabase(autoStartIfIdle: false),
     );
+    unawaited(_repository.refreshProductionTargetsFromSupabase());
     return _repository.refreshProductsFromSupabase();
   }
+
+  /// Sincroniza sob demanda as metas consolidadas da Campanha em Produção (`v_kiosk_campaign_production`)
+  Future<Result<Map<String, KioskProductionTargetModel>>>
+  refreshProductionTargets() {
+    return _repository.refreshProductionTargetsFromSupabase();
+  }
+
+  /// Carrega sob demanda o detalhamento completo (`get_kiosk_production_targets`) de um produto específico
+  Future<Result<KioskProductionTargetModel?>> fetchProductTargetDetail(
+    String productId, {
+    String? recipeId,
+  }) {
+    return _repository.fetchProductTargetDetail(
+      productId: productId,
+      recipeId: recipeId,
+    );
+  }
+
+  KioskProductionTargetModel? targetForProduct(String productId) =>
+      productionTargetsByProduct.value[productId];
+
+  int todayNetForProduct(String productId) =>
+      dailyNetByProduct.value[productId] ?? 0;
 
   /// Sincroniza sob demanda as Ordens de Produção (OPs) do Supabase
   Future<Result<List<ProductionOrderModel>>> refreshProductionOrders({
@@ -763,7 +939,7 @@ final class EggCountViewModel {
     final carry = carryOverUnits.value.clamp(0, boxCap - 1);
 
     if (reason.isAddition) {
-      final prevNet = dailyNetCount.value;
+      final prevProdNet = activeProductTodayNetCount.value;
       final prevBatchBoxes = batchCompletedBoxes.value;
       batchManualAdditions.value += absQty;
       batchNetAdjustment.value += absQty;
@@ -772,6 +948,7 @@ final class EggCountViewModel {
         0,
         99999999,
       );
+      final newProdNet = (prevProdNet + absQty).clamp(0, 99999999);
       batch(() {
         dailyGrossCount.value += absQty;
         dailyNetCount.value = newDailyNet;
@@ -779,6 +956,10 @@ final class EggCountViewModel {
         dailyCompletedBoxes.value =
             max(0, dailyCompletedBoxes.value - prevBatchBoxes) +
             ((newBatchNet + carry) ~/ boxCap);
+        dailyNetByProduct.value = {
+          ...dailyNetByProduct.value,
+          current.product.id: newProdNet,
+        };
       });
       _audioService?.playEggHit();
       _recordVisualHitConfirmation(
@@ -786,7 +967,10 @@ final class EggCountViewModel {
         now: DateTime.now(),
         isManualAdjustment: true,
       );
-      _checkGoalCelebration(previousNet: prevNet, currentNet: newDailyNet);
+      _checkGoalCelebration(
+        previousProductNet: prevProdNet,
+        currentProductNet: newProdNet,
+      );
     } else {
       final prevBatchBoxes = batchCompletedBoxes.value;
       batchNetAdjustment.value = max(
@@ -841,6 +1025,7 @@ final class EggCountViewModel {
     _roomSub?.cancel();
     _carryOverSub?.cancel();
     _activeBatchNetSub?.cancel();
+    _productionTargetsSub?.cancel();
     _hitAnimationTimer?.cancel();
     _rapidPulseClearTimer?.cancel();
     _speedTickerTimer?.cancel();
